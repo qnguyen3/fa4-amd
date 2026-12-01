@@ -838,19 +838,21 @@ def test_fa4_fwd_input_validation_and_phase2_guards() -> None:
     finally:
         del k_huge
 
-    # Phase 2 unimplemented kwargs must raise explicit NotImplementedError.
+    # Unimplemented / Phase 3 kwargs must raise explicit NotImplementedError.
     for kw in [
         dict(qv=q),
         dict(gather_kv_indices=torch.zeros(1, 64, 16, dtype=torch.int32, device=device)),
-        dict(num_splits=2),
-        dict(score_mod=lambda s, *a: s),
-        dict(mask_mod=lambda *a: True),
-        dict(aux_tensors=[q]),
-        dict(block_sparse_tensors=object()),
-        dict(scales=object()),
+        dict(score_mod_bwd=lambda s, *a: s),
+        dict(block_sparse_tensors_bwd=object()),
     ]:
         with pytest.raises(NotImplementedError):
             flash_attn_func(q, k, v, **kw)
+
+    # Invalid Phase 2 types must raise TypeError.
+    with pytest.raises(TypeError, match="BlockSparseTensorsTorch"):
+        flash_attn_func(q, k, v, block_sparse_tensors=object())
+    with pytest.raises(TypeError, match="TensorwiseScales"):
+        flash_attn_func(q, k, v, scales=object())
 
 
 @pytest.mark.fa4

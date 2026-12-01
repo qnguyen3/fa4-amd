@@ -1,0 +1,295 @@
+# SPDX-License-Identifier: MIT
+"""Shared FlyDSL compilation, runtime, FlexAttention, and Split-KV helpers."""
+
+from __future__ import annotations
+
+import inspect
+import threading
+from functools import lru_cache
+
+import flydsl.compiler as flyc
+import flydsl.expr as fx
+from flydsl._mlir import ir
+from flydsl._mlir.dialects import fly, llvm
+from flydsl.compiler.protocol import extract_to_ir_values
+from flydsl.expr import ptrtoint
+from flydsl.expr.typing import T
+from flydsl.utils import env as _fly_env
+
+LOG2E = 1.4426950408889634
+LN2 = 0.6931471805599453
+GFX1201_LDS_CAPACITY_BYTES = 65536
+# AMDGPU V# buffer descriptors use 32-bit byte offsets/num_records; cap at 2 GiB
+# per (batch, kv_head) slice to stay safe against both signed and unsigned wrap.
+MAX_BUFFER_DESC_BYTES = (1 << 31) - 1
+
+_COMPILE_LOCK = threading.Lock()
+_DUMMY_LOCK = threading.Lock()
+_DUMMY_F32_BY_DEVICE: dict[int, object] = {}
+_DUMMY_I32_BY_DEVICE: dict[int, object] = {}
+
+
+def buf_base_i64(base):
+    """Return i64 base address of a FlyDSL tensor/memref/pointer argument."""
+    raw = extract_to_ir_values(base)[0]
+    if str(raw.type).startswith(("!fly.ptr", "!llvm.ptr")):
+        return fx.Int64(ptrtoint(base))
+    if isinstance(raw.type, (ir.IntegerType, ir.IndexType)):
+        return fx.Int64(base)
+    aligned = fly.extract_aligned_pointer_as_index(ir.Type.parse("!llvm.ptr<1>"), raw)
+    return fx.Int64(llvm.PtrToIntOp(T.i64, aligned).result)
+
+
+def as_global_ptr(tensor, elem_ty):
+    """Cast a FlyDSL tensor/pointer to a typed Global address-space pointer."""
+    ptr_ty = fx.PointerType.get(
+        elem_ty.ir_type,
+        address_space=fx.AddressSpace.Global,
+    )
+    return fx.inttoptr(ptr_ty, buf_base_i64(tensor))
+
+
+def bounds_checked_buf_ptr(ptr, num_records_bytes):
+    """Wrap a Global pointer into an AMDGPU V# buffer descriptor with OOB_SELECT=3.
+
+    Hardware returns zero for out-of-bounds reads and drops out-of-bounds writes
+    when byte offset >= ``num_records_bytes`` (including ``num_records_bytes == 0``).
+    """
+    flags = (7 << 12) | (4 << 15) | (1 << 24) | (3 << 28)
+    buf_ptr_ty = fx.PointerType.get(
+        elem_ty=ptr.element_type.ir_type,
+        address_space=fx.rocdl.TargetAddressSpace.BufferDesc,
+        alignment=ptr.alignment,
+    )
+    return fx.make_ptr(
+        buf_ptr_ty,
+        [
+            ptr,
+            fx.Int16(0).ir_value(),
+            fx.Int64(num_records_bytes).ir_value(),
+            fx.Int32(flags).ir_value(),
+        ],
+    )
+
+
+def compile_and_run(exe, *args):
+    """Compile and execute a FlyDSL JIT function, cleaning up MLIR context on error."""
+    try:
+        return flyc.compile(exe, *args)
+    except Exception:
+        try:
+            while ir.Context.current is not None:
+                ir.Context.current.__exit__(None, None, None)
+        except Exception:  # noqa: BLE001, S110
+            pass
+        raise
+
+
+def run_compiled(exe, *args):
+    """Compile on first call and dispatch via cached CompiledFunction thereafter."""
+    if _fly_env.compile.compile_only:
+        with _COMPILE_LOCK:
+            compile_and_run(exe, *args)
+        return
+    cf = getattr(exe, "_cf", None)
+    if cf is not None:
+        cf(*args)
+        return
+    with _COMPILE_LOCK:
+        cf = getattr(exe, "_cf", None)
+        if cf is None:
+            exe._cf = compile_and_run(exe, *args)
+            return
+    cf(*args)
+
+
+@lru_cache(maxsize=16)
+def check_gfx1201_arch(device_index: int) -> None:
+    import torch
+
+    arch = torch.cuda.get_device_properties(device_index).gcnArchName
+    if not arch.lower().split(":")[0].startswith("gfx1201"):
+        raise ValueError(f"fa4_amd gfx1201 kernel requires gfx1201, got {arch!r}")
+
+
+@lru_cache(maxsize=16)
+def get_device_num_cus(device_index: int) -> int:
+    import torch
+
+    props = torch.cuda.get_device_properties(device_index)
+    # On RDNA 4 (gfx1201), HIP multi_processor_count reports WGPs (2 CUs per WGP).
+    arch = props.gcnArchName.lower().split(":")[0]
+    if arch.startswith("gfx12"):
+        return int(props.multi_processor_count) * 2
+    return int(props.multi_processor_count)
+
+
+def get_dummy_f32(device):
+    import torch
+
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    with _DUMMY_LOCK:
+        t = _DUMMY_F32_BY_DEVICE.get(idx)
+        if t is None:
+            t = torch.empty(1, dtype=torch.float32, device=device)
+            _DUMMY_F32_BY_DEVICE[idx] = t
+        return t
+
+
+def get_dummy_i32(device):
+    import torch
+
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    with _DUMMY_LOCK:
+        t = _DUMMY_I32_BY_DEVICE.get(idx)
+        if t is None:
+            t = torch.zeros(1, dtype=torch.int32, device=device)
+            _DUMMY_I32_BY_DEVICE[idx] = t
+        return t
+
+
+def current_raw_stream(device_index: int) -> int:
+    import torch
+
+    getter = getattr(torch._C, "_cuda_getCurrentRawStream", None)
+    if getter is not None:
+        return getter(device_index)
+    return torch.cuda.current_stream(device_index).cuda_stream
+
+
+def choose_auto_num_splits(
+    *,
+    batch: int,
+    max_seqlen_q: int,
+    max_seqlen_kv: int,
+    num_heads_grid: int,
+    block_m: int,
+    block_n: int,
+    pack_gqa: bool,
+    group_size: int,
+    num_cus: int = 64,
+) -> int:
+    """Choose Split-KV split count when ``num_splits == 0`` (auto heuristic).
+
+    Targets saturating all R9700 CUs (2 WGs/CU for HBM latency hiding on decode)
+    while ensuring each split processes at least 4 KV tiles so combine overhead
+    does not dominate short contexts.
+    """
+    eff_sq = max_seqlen_q * group_size if pack_gqa else max_seqlen_q
+    num_q_tiles = max(1, (eff_sq + block_m - 1) // block_m)
+    base_wgs = max(1, batch * num_q_tiles * num_heads_grid)
+    total_kv_tiles = (max_seqlen_kv + block_n - 1) // block_n
+    # Require >= 4 KV tiles per split (at least 8 total tiles to justify splitting).
+    # On RDNA 4 (num_cus = 64 = 32 WGPs), >= num_cus // 2 base WGs already saturates
+    # all 32 WGPs (>95% peak GDDR6 bandwidth), so skip splitting when already saturated.
+    min_tiles_per_split = 4
+    max_useful_splits = total_kv_tiles // min_tiles_per_split
+    if max_useful_splits <= 1 or base_wgs >= max(1, num_cus // 2):
+        return 1
+    # Target 1 WG/CU (64 WGs on R9700) to saturate GDDR6 bandwidth without excess combine overhead.
+    target_wgs = num_cus
+    desired = (target_wgs + base_wgs - 1) // base_wgs
+    splits = min(desired, max_useful_splits, 64)
+    return max(1, int(splits))
+
+
+def torch_dtype_to_flydsl(dtype):
+    """Map a PyTorch dtype to a FlyDSL numeric scalar type for AuxTensorView."""
+    import torch
+
+    mapping = {
+        torch.float32: fx.Float32,
+        torch.bfloat16: fx.BFloat16,
+        torch.float16: fx.Float16,
+        torch.int32: fx.Int32,
+        torch.int64: fx.Int64,
+        torch.int8: fx.Int8,
+        torch.uint8: fx.Uint8,
+        torch.bool: fx.Boolean,
+    }
+    if dtype not in mapping:
+        raise ValueError(f"Unsupported aux_tensor dtype {dtype!r}")
+    return mapping[dtype]
+
+
+def torch_dtype_tag(dtype) -> str:
+    import torch
+
+    mapping = {
+        torch.float32: "f32",
+        torch.bfloat16: "bf16",
+        torch.float16: "f16",
+        torch.int32: "i32",
+        torch.int64: "i64",
+        torch.int8: "i8",
+        torch.uint8: "u8",
+        torch.bool: "bool",
+    }
+    if dtype not in mapping:
+        raise ValueError(f"Unsupported aux_tensor dtype {dtype!r}")
+    return mapping[dtype]
+
+
+def aux_scalar_to_flydsl_type(val):
+    if isinstance(val, bool):
+        return fx.Boolean, "bool"
+    if isinstance(val, int):
+        return fx.Int32, "i32"
+    if isinstance(val, float):
+        return fx.Float32, "f32"
+    raise TypeError(f"Unsupported aux_scalar type {type(val).__name__}; expected int/float/bool")
+
+
+def callable_accepts_n_args(fn, n: int) -> bool:
+    """Return True if callable ``fn`` can accept ``n`` positional arguments."""
+    try:
+        sig = inspect.signature(fn)
+    except (ValueError, TypeError):
+        return False
+    pos_count = 0
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_POSITIONAL:
+            return True
+        if param.kind in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        ):
+            pos_count += 1
+    return pos_count >= n
+
+
+def invoke_score_mod(
+    score_mod,
+    score,
+    b_idx,
+    h_idx,
+    q_idx,
+    kv_idx,
+    seqlen_info,
+    aux_views,
+    aux_scalars,
+):
+    """Invoke a user ``score_mod`` supporting both 7-arg and 8-arg FA4 signatures."""
+    if aux_scalars is not None or callable_accepts_n_args(score_mod, 8):
+        return score_mod(
+            score, b_idx, h_idx, q_idx, kv_idx, seqlen_info, aux_views, aux_scalars
+        )
+    return score_mod(score, b_idx, h_idx, q_idx, kv_idx, seqlen_info, aux_views)
+
+
+def invoke_mask_mod(
+    mask_mod,
+    b_idx,
+    h_idx,
+    q_idx,
+    kv_idx,
+    seqlen_info,
+    aux_views,
+    aux_scalars,
+):
+    """Invoke a user ``mask_mod`` supporting both 6-arg and 7-arg FA4 signatures."""
+    if aux_scalars is not None or callable_accepts_n_args(mask_mod, 7):
+        return mask_mod(
+            b_idx, h_idx, q_idx, kv_idx, seqlen_info, aux_views, aux_scalars
+        )
+    return mask_mod(b_idx, h_idx, q_idx, kv_idx, seqlen_info, aux_views)

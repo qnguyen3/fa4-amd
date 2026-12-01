@@ -1,45 +1,64 @@
 # SPDX-License-Identifier: MIT
 """Flash Attention 4 forward kernel for AMD RDNA 4 (gfx1201 / Radeon AI PRO R9700).
 
-Key RDNA 4 + FA4 architectural features:
+Phase 1 + Phase 2 full BF16/FP16 inference kernel:
   - Wave32 16x16x16 BF16/FP16 WMMA -> FP32 accumulation.
-  - Transposed, 16-byte-aligned bank-conflict-free V_T[d, kv] in LDS so GEMM2
-    reads packed v8bf16/v8f16 operands via single 128-bit ``ds_load_b128``
-    instructions (eliminating the baseline's 66.7% scalar V LDS load stalls).
-  - Double-overlapped K/V global-to-LDS pipeline: K_{t+1} global loads overlap
-    with GEMM2_t and V_t global loads overlap with GEMM1_t + Softmax_t.
-  - Hardware OOB-checked V# buffer descriptors (OOB_SELECT=3) for zero-copy
-    arbitrary sequence lengths and arbitrary BSHD tensor strides.
-  - GQA/MQA (with optional ``pack_gqa`` query-head interleaving), ``return_lse``,
-    bottom-right causal cross-attention, sliding window ``(left, right)``,
-    overflow-safe logit ``softcap``, and ``learnable_sink``.
-  - FA4 conditional O-rescaling (``rescale_threshold``) with wave-uniform skip,
-    plus optional hybrid Horner polynomial ``exp2`` emulation (``ex2_emu_freq``).
+  - Universal transposed bank-conflict-free V_T[d, kv] in LDS using adjacent-lane
+    row-pair shuffle (``shuffle_xor(1, 32)``) + 128-bit ``ds_load_b128`` in GEMM2.
+  - Decoupled ``HEAD_DIM_QK`` and ``HEAD_DIM_V`` supporting symmetric and
+    asymmetric head dims (multiples of 8 up to 256: 64, 80, 96, 128, 192, 256, ...).
+  - Zero-spill ``head_dim = 256`` mode via LDS-resident Q (``q_in_lds=True``) +
+    shared K/V LDS arena (53.5 KB <= 64 KB).
+  - Unified dense BSHD and packed varlen THD scheduler (``cu_seqlens_q/k``,
+    ``seqused_q/k``) with zero-length sequence handling and exact per-sequence
+    V# ``OOB_SELECT=3`` descriptors.
+  - FlexAttention Python-traced ``score_mod`` / ``mask_mod`` (with ``aux_tensors``
+    and ``aux_scalars``) + CSR ``block_sparse_tensors`` (``full_blocks`` +
+    ``mask_blocks``).
+  - Split-KV decode mode (``num_splits > 1`` and auto ``num_splits == 0``) chained
+    into ``fwd_combine_gfx1201``.
+  - GQA/MQA (with ``pack_gqa``), ``return_lse``, bottom-right causal
+    cross-attention, sliding window ``(left, right)``, overflow-safe ``softcap``,
+    ``learnable_sink``, FA4 conditional O-rescaling (``rescale_threshold``), and
+    optional hybrid Horner polynomial ``exp2`` emulation (``ex2_emu_freq``).
 """
 
 import math as host_math
-import threading
 from functools import lru_cache
+from typing import Any, Callable, Optional, Tuple
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl._mlir import ir
-from flydsl._mlir.dialects import fly, llvm
 from flydsl.compiler.protocol import extract_to_ir_values
 from flydsl.expr import const_expr, gpu, ptrtoint, range_constexpr, rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
-from flydsl.utils import env as _fly_env
 
-_LOG2E = 1.4426950408889634
-_LN2 = 0.6931471805599453
-_GFX1201_LDS_CAPACITY_BYTES = 65536
-# AMDGPU V# buffer descriptors use 32-bit byte offsets/num_records; cap at 2 GiB
-# per (batch, kv_head) slice to stay safe against both signed and unsigned wrap.
-_MAX_BUFFER_DESC_BYTES = (1 << 31) - 1
+from ..types import AuxTensorView, BlockSparseTensorsTorch, SeqlenInfoQK
+from ._common import (
+    GFX1201_LDS_CAPACITY_BYTES,
+    LN2,
+    LOG2E,
+    MAX_BUFFER_DESC_BYTES,
+    as_global_ptr,
+    aux_scalar_to_flydsl_type,
+    bounds_checked_buf_ptr,
+    check_gfx1201_arch,
+    choose_auto_num_splits,
+    current_raw_stream,
+    get_device_num_cus,
+    get_dummy_f32,
+    get_dummy_i32,
+    invoke_mask_mod,
+    invoke_score_mod,
+    run_compiled,
+    torch_dtype_tag,
+    torch_dtype_to_flydsl,
+)
+from .fwd_combine_gfx1201 import run_fa4_combine_gfx1201
 
-_COMPILE_LOCK = threading.Lock()
-_DUMMY_LOCK = threading.Lock()
+_MAX_AUX_TENSORS = 4
+_MAX_AUX_SCALARS = 4
 
 # Degree-3 minimax polynomial for 2^x on x in [0, 1) (from FlashAttention-4 utils.py).
 _POLY_EX2_DEG3 = (
@@ -50,57 +69,31 @@ _POLY_EX2_DEG3 = (
 )
 
 
-def _buf_base_i64(base):
-    """Return i64 base address of a FlyDSL tensor/memref/pointer argument."""
-    raw = extract_to_ir_values(base)[0]
-    if str(raw.type).startswith(("!fly.ptr", "!llvm.ptr")):
-        return fx.Int64(ptrtoint(base))
-    if isinstance(raw.type, (ir.IntegerType, ir.IndexType)):
-        return fx.Int64(base)
-    aligned = fly.extract_aligned_pointer_as_index(ir.Type.parse("!llvm.ptr<1>"), raw)
-    return fx.Int64(llvm.PtrToIntOp(T.i64, aligned).result)
+def _pad_hdim(d: int) -> int:
+    return ((d + 15) // 16) * 16
 
 
-def _compile_and_run(exe, *args):
-    """Compile and execute a FlyDSL JIT function, cleaning up MLIR context on error."""
-    try:
-        return flyc.compile(exe, *args)
-    except Exception:
-        try:
-            while ir.Context.current is not None:
-                ir.Context.current.__exit__(None, None, None)
-        except Exception:  # noqa: BLE001, S110
-            pass
-        raise
-
-
-def _run_compiled(exe, *args):
-    """Compile on first call and dispatch via cached CompiledFunction thereafter."""
-    if _fly_env.compile.compile_only:
-        with _COMPILE_LOCK:
-            _compile_and_run(exe, *args)
-        return
-    cf = getattr(exe, "_cf", None)
-    if cf is not None:
-        cf(*args)
-        return
-    with _COMPILE_LOCK:
-        cf = getattr(exe, "_cf", None)
-        if cf is None:
-            exe._cf = _compile_and_run(exe, *args)
-            return
-    cf(*args)
-
-
-def get_fa4_fwd_lds_bytes(head_dim: int, block_n: int) -> int:
+def get_fa4_fwd_lds_bytes(
+    head_dim_qk: int,
+    block_n: int,
+    head_dim_v: Optional[int] = None,
+    *,
+    block_m: int = 128,
+    q_in_lds: bool = False,
+    share_kv_lds: Optional[bool] = None,
+) -> int:
     """Return static LDS allocation in bytes for the FA4 gfx1201 forward kernel."""
-    k_stride = head_dim + 8
+    d_qk_pad = _pad_hdim(head_dim_qk)
+    d_v_pad = _pad_hdim(head_dim_qk if head_dim_v is None else head_dim_v)
+    k_stride = d_qk_pad + 8
     v_t_stride = block_n + 8
     k_elems = block_n * k_stride
-    # Extra 8-half (16B) stagger pad per 8 d-rows breaks store bank conflicts
-    # while keeping every V_T row 16-byte aligned for ds_load_b128.
-    v_elems = head_dim * v_t_stride + (head_dim // 8) * 8
-    return (k_elems + v_elems) * 2
+    v_elems = d_v_pad * v_t_stride + (d_v_pad // 8) * 8
+    q_elems = block_m * (d_qk_pad + 8) if q_in_lds else 0
+    if share_kv_lds is None:
+        share_kv_lds = q_in_lds
+    kv_elems = max(k_elems, v_elems) if share_kv_lds else (k_elems + v_elems)
+    return (q_elems + kv_elems) * 2
 
 
 def pick_fa4_gfx1201_tiles(
@@ -109,24 +102,58 @@ def pick_fa4_gfx1201_tiles(
     head_dim: int,
     causal: bool,
     *,
+    head_dim_v: Optional[int] = None,
     has_window: bool = False,
-) -> tuple[int, int, int]:
+    split_kv: bool = False,
+    has_block_sparse: bool = False,
+    sparse_block_size: Optional[Tuple[int, int]] = None,
+) -> Tuple[int, int, int]:
     """Return ``(block_m, block_n, waves_per_eu)`` tuned for gfx1201."""
     del seqlen_kv, has_window
-    if head_dim <= 64:
+    d_qk_pad = _pad_hdim(head_dim)
+    d_v_pad = _pad_hdim(head_dim if head_dim_v is None else head_dim_v)
+
+    if has_block_sparse and sparse_block_size is not None:
+        sp_m, sp_n = sparse_block_size
+        # Pick BLOCK_M dividing sp_m (<=128, or <=64 for D=256) and BLOCK_N dividing sp_n.
+        max_bm = 64 if (d_qk_pad + d_v_pad > 320) else 128
+        bm = max_bm
+        while bm > 16 and (sp_m % bm != 0):
+            bm //= 2
+        bn = 64 if (sp_n % 64 == 0 and d_qk_pad <= 64) else 32
+        if sp_n % bn != 0:
+            raise ValueError(
+                f"block_sparse_tensors block_size[1]={sp_n} must be a multiple of 32"
+            )
+        wpe = 1 if (d_qk_pad + d_v_pad > 320) else 2
+        return bm, bn, wpe
+
+    # Large head dims (e.g. D=256, or (256, 128)): Q in LDS + shared KV arena fits in 64 KB at BM=64.
+    if d_qk_pad + d_v_pad > 320:
+        return 64, 32, 1
+
+    # Asymmetric large QK (e.g. MLA 192 / 128): fits in VGPRs cleanly at BM=128, BN=32.
+    if d_qk_pad > 128 or d_v_pad > 128:
+        return (64, 32, 1) if (split_kv and seqlen_q <= 16) else (128, 32, 1)
+
+    if d_qk_pad <= 64 and d_v_pad <= 64:
+        if split_kv and seqlen_q <= 16:
+            return 64, 32, 2
         if causal:
             return (256, 64, 2) if seqlen_q >= 1024 else (128, 32, 2)
         return 128, 64, 2
-    # head_dim == 128:
-    # (256, 32) gives 16 waves/WG (512 threads == 32*16 KV chunks -> 1 batch/thread),
-    # 2x K/V HBM reuse, 19.5 KB LDS, and lowest VGPR pressure on gfx1201.
-    if seqlen_q >= 512:
+
+    # Standard D <= 128 (e.g. D=80, 96, 128):
+    if split_kv and seqlen_q <= 16:
+        return 64, 32, 2
+    if seqlen_q >= 512 and not split_kv:
         return 256, 32, 2
     return 128, 32, 2
 
 
 def build_fa4_fwd_gfx1201_module(
     head_dim: int,
+    head_dim_v: Optional[int] = None,
     group_size: int = 1,
     causal: bool = False,
     dtype_str: str = "bf16",
@@ -142,6 +169,22 @@ def build_fa4_fwd_gfx1201_module(
     rescale_threshold: float = 8.0,
     ex2_emu_freq: int = 0,
     prefetch_k: bool = True,
+    q_in_lds: bool = False,
+    share_kv_lds: Optional[bool] = None,
+    has_cu_seqlens_q: bool = False,
+    has_cu_seqlens_k: bool = False,
+    has_seqused_q: bool = False,
+    has_seqused_k: bool = False,
+    split_kv: bool = False,
+    score_mod: Optional[Callable] = None,
+    mask_mod: Optional[Callable] = None,
+    aux_tensor_specs: Tuple[Tuple[str, int], ...] = (),
+    aux_scalar_specs: Tuple[str, ...] = (),
+    has_block_sparse: bool = False,
+    has_full_blocks: bool = False,
+    sparse_block_m: int = 0,
+    sparse_block_n: int = 0,
+    sparse_uses_kv_head: bool = False,
     unsafe_fp_math: bool = True,
     fast_fp_math: bool = True,
     daz: bool = True,
@@ -154,7 +197,19 @@ def build_fa4_fwd_gfx1201_module(
     K_SUB_N = 32
     ROWS_PER_WAVE = WMMA_M
 
-    assert head_dim in (64, 128), f"Phase 1 supports head_dim in (64, 128), got {head_dim}"
+    HEAD_DIM_QK = int(head_dim)
+    HEAD_DIM_V = int(head_dim if head_dim_v is None else head_dim_v)
+    assert HEAD_DIM_QK >= 16 and HEAD_DIM_QK <= 256 and HEAD_DIM_QK % 8 == 0, (
+        f"head_dim_qk must be a multiple of 8 in [16, 256], got {HEAD_DIM_QK}"
+    )
+    assert HEAD_DIM_V >= 16 and HEAD_DIM_V <= 256 and HEAD_DIM_V % 8 == 0, (
+        f"head_dim_v must be a multiple of 8 in [16, 256], got {HEAD_DIM_V}"
+    )
+    HEAD_DIM_QK_PAD = _pad_hdim(HEAD_DIM_QK)
+    HEAD_DIM_V_PAD = _pad_hdim(HEAD_DIM_V)
+    CHECK_HDIM_QK_OOB = HEAD_DIM_QK != HEAD_DIM_QK_PAD
+    CHECK_HDIM_V_OOB = HEAD_DIM_V != HEAD_DIM_V_PAD
+
     assert dtype_str in ("bf16", "f16"), f"unsupported dtype_str {dtype_str!r}"
     assert block_m % ROWS_PER_WAVE == 0, f"block_m={block_m} must be a multiple of {ROWS_PER_WAVE}"
     assert block_n % K_SUB_N == 0, f"block_n={block_n} must be a multiple of {K_SUB_N}"
@@ -162,25 +217,79 @@ def build_fa4_fwd_gfx1201_module(
     if pack_gqa and group_size == 1:
         pack_gqa = False
 
-    lds_bytes = get_fa4_fwd_lds_bytes(head_dim, block_n)
-    assert (
-        lds_bytes <= _GFX1201_LDS_CAPACITY_BYTES
-    ), f"LDS {lds_bytes}B exceeds gfx1201 64KB limit"
+    BLOCK_M = int(block_m)
+    BLOCK_N = int(block_n)
+    GROUP_SIZE = int(group_size)
+    CAUSAL = bool(causal)
+    HAS_WINDOW_LEFT = bool(has_window_left)
+    HAS_WINDOW_RIGHT = bool(has_window_right or causal)
+    HAS_SOFTCAP = bool(has_softcap)
+    HAS_SINK = bool(has_sink)
+    PACK_GQA = bool(pack_gqa)
+    SPLIT_KV = bool(split_kv)
+    RETURN_LSE = bool(return_lse or split_kv)
+    HAS_CU_Q = bool(has_cu_seqlens_q)
+    HAS_CU_K = bool(has_cu_seqlens_k)
+    HAS_SU_Q = bool(has_seqused_q)
+    HAS_SU_K = bool(has_seqused_k)
+    HAS_VARLEN_Q = HAS_CU_Q or HAS_SU_Q
+    HAS_SCORE_MOD = score_mod is not None
+    HAS_MASK_MOD = mask_mod is not None
+    HAS_BLOCK_SPARSE = bool(has_block_sparse)
+    HAS_FULL_BLOCKS = bool(has_full_blocks and has_block_sparse)
+    SPARSE_USES_KV_HEAD = bool(sparse_uses_kv_head)
+    NUM_AUX_TENSORS = len(aux_tensor_specs)
+    NUM_AUX_SCALARS = len(aux_scalar_specs)
+    assert NUM_AUX_TENSORS <= _MAX_AUX_TENSORS, f"max {_MAX_AUX_TENSORS} aux_tensors supported"
+    assert NUM_AUX_SCALARS <= _MAX_AUX_SCALARS, f"max {_MAX_AUX_SCALARS} aux_scalars supported"
 
-    BLOCK_M = block_m
-    BLOCK_N = block_n
-    HEAD_DIM = head_dim
-    GROUP_SIZE = group_size
-    CAUSAL = causal
-    HAS_WINDOW_LEFT = has_window_left
-    HAS_WINDOW_RIGHT = has_window_right or causal
-    HAS_SOFTCAP = has_softcap
-    HAS_SINK = has_sink
-    PACK_GQA = pack_gqa
-    RETURN_LSE = return_lse
-    RESCALE_THRESHOLD = float(rescale_threshold)
+    if HAS_BLOCK_SPARSE:
+        SPARSE_BM = sparse_block_m if sparse_block_m > 0 else BLOCK_M
+        SPARSE_BN = sparse_block_n if sparse_block_n > 0 else BLOCK_N
+        assert SPARSE_BM >= BLOCK_M and SPARSE_BM % BLOCK_M == 0, (
+            f"sparse block_m ({SPARSE_BM}) must be a multiple of kernel block_m ({BLOCK_M})"
+        )
+        assert SPARSE_BN >= BLOCK_N and SPARSE_BN % BLOCK_N == 0, (
+            f"sparse block_n ({SPARSE_BN}) must be a multiple of kernel block_n ({BLOCK_N})"
+        )
+        Q_SUB_BLOCKS = SPARSE_BM // BLOCK_M
+        KV_SUB_BLOCKS = SPARSE_BN // BLOCK_N
+    else:
+        SPARSE_BM = BLOCK_M
+        SPARSE_BN = BLOCK_N
+        Q_SUB_BLOCKS = 1
+        KV_SUB_BLOCKS = 1
+
+    Q_IN_LDS = bool(q_in_lds)
+    if share_kv_lds is None:
+        SHARE_KV_LDS = Q_IN_LDS
+    else:
+        SHARE_KV_LDS = bool(share_kv_lds)
+
+    # Check LDS budget; fall back to shared K/V arena automatically if needed.
+    lds_bytes = get_fa4_fwd_lds_bytes(
+        HEAD_DIM_QK, BLOCK_N, HEAD_DIM_V, block_m=BLOCK_M, q_in_lds=Q_IN_LDS, share_kv_lds=SHARE_KV_LDS
+    )
+    if lds_bytes > GFX1201_LDS_CAPACITY_BYTES and not SHARE_KV_LDS:
+        SHARE_KV_LDS = True
+        lds_bytes = get_fa4_fwd_lds_bytes(
+            HEAD_DIM_QK, BLOCK_N, HEAD_DIM_V, block_m=BLOCK_M, q_in_lds=Q_IN_LDS, share_kv_lds=True
+        )
+    assert lds_bytes <= GFX1201_LDS_CAPACITY_BYTES, (
+        f"LDS {lds_bytes}B exceeds gfx1201 64KB limit "
+        f"(D_qk={HEAD_DIM_QK}, D_v={HEAD_DIM_V}, BM={BLOCK_M}, BN={BLOCK_N}, q_in_lds={Q_IN_LDS})"
+    )
+
+    RESCALE_THRESHOLD = 0.0 if (HAS_SOFTCAP or HAS_SCORE_MOD) else float(rescale_threshold)
     EX2_EMU_FREQ = int(ex2_emu_freq)
-    PREFETCH_K = bool(prefetch_k)
+    # Disable K cross-tile prefetch in block-sparse mode or Q_IN_LDS (keeps VGPRs low & loop clean).
+    PREFETCH_K = bool(prefetch_k) and (not HAS_BLOCK_SPARSE) and (not Q_IN_LDS)
+
+    # Preserve IEEE -inf comparisons if user score_mod can return -inf.
+    if HAS_SCORE_MOD:
+        fast_fp_math = False
+        unsafe_fp_math = False
+        daz = False
 
     NUM_WAVES = BLOCK_M // ROWS_PER_WAVE
     BLOCK_SIZE = NUM_WAVES * WARP_SIZE
@@ -190,45 +299,76 @@ def build_fa4_fwd_gfx1201_module(
     NUM_S_VALS = NUM_S_ACCS * 8
 
     K_STEP_QK = WMMA_K
-    K_STEPS_QK = HEAD_DIM // K_STEP_QK
+    K_STEPS_QK = HEAD_DIM_QK_PAD // K_STEP_QK
     WMMA_LANE_K = 8
 
     D_CHUNK = WMMA_N
-    D_CHUNKS = HEAD_DIM // D_CHUNK
+    D_CHUNKS = HEAD_DIM_V_PAD // D_CHUNK
 
     PV_K_STEP = WMMA_K
     PV_K_STEPS = K_SUB_N // PV_K_STEP
 
-    # Cooperative global->LDS load geometry (128-bit = 8 halfs per load).
+    # Cooperative global->LDS load geometry (128-bit = 8 halfs per load), decoupled for K and V.
     VEC_WIDTH = 8
-    THREADS_PER_ROW_LOAD = HEAD_DIM // VEC_WIDTH
-    NUM_KV_CHUNKS = BLOCK_N * THREADS_PER_ROW_LOAD
-    NUM_BATCHES_KV = (NUM_KV_CHUNKS + BLOCK_SIZE - 1) // BLOCK_SIZE
-    KV_NEEDS_GUARD = NUM_BATCHES_KV * BLOCK_SIZE != NUM_KV_CHUNKS
+    THREADS_PER_ROW_K = HEAD_DIM_QK_PAD // VEC_WIDTH
+    NUM_K_CHUNKS = BLOCK_N * THREADS_PER_ROW_K
+    NUM_BATCHES_K = (NUM_K_CHUNKS + BLOCK_SIZE - 1) // BLOCK_SIZE
+    K_NEEDS_GUARD = NUM_BATCHES_K * BLOCK_SIZE != NUM_K_CHUNKS
+
+    THREADS_PER_ROW_V = HEAD_DIM_V_PAD // VEC_WIDTH
+    NUM_V_CHUNKS = BLOCK_N * THREADS_PER_ROW_V
+    NUM_BATCHES_V = (NUM_V_CHUNKS + BLOCK_SIZE - 1) // BLOCK_SIZE
+    V_NEEDS_GUARD = NUM_BATCHES_V * BLOCK_SIZE != NUM_V_CHUNKS
 
     # 16-byte aligned, bank-conflict-free LDS strides for ds_load_b128.
-    K_STRIDE = HEAD_DIM + 8
+    Q_STRIDE = HEAD_DIM_QK_PAD + 8
+    K_STRIDE = HEAD_DIM_QK_PAD + 8
     V_T_STRIDE = BLOCK_N + 8
     V_T_STRIDE_I32 = V_T_STRIDE // 2
+
+    LDS_Q_SIZE = BLOCK_M * Q_STRIDE if Q_IN_LDS else 0
+    LDS_K_BASE = LDS_Q_SIZE
     LDS_K_SIZE = BLOCK_N * K_STRIDE
-    LDS_V_BASE = LDS_K_SIZE
+    LDS_V_BASE = LDS_K_BASE if SHARE_KV_LDS else (LDS_K_BASE + LDS_K_SIZE)
     LDS_V_BASE_I32 = LDS_V_BASE // 2
-    LDS_V_SIZE = HEAD_DIM * V_T_STRIDE + (HEAD_DIM // 8) * 8
-    LDS_TOTAL_ELEMS = LDS_K_SIZE + LDS_V_SIZE
+    LDS_V_SIZE = HEAD_DIM_V_PAD * V_T_STRIDE + (HEAD_DIM_V_PAD // 8) * 8
+    LDS_TOTAL_ELEMS = LDS_Q_SIZE + (
+        max(LDS_K_SIZE, LDS_V_SIZE) if SHARE_KV_LDS else (LDS_K_SIZE + LDS_V_SIZE)
+    )
 
     elem_numeric_cls = fx.BFloat16 if dtype_str == "bf16" else fx.Float16
+    _TAG_TO_FLY = {
+        "f32": fx.Float32,
+        "bf16": fx.BFloat16,
+        "f16": fx.Float16,
+        "i32": fx.Int32,
+        "i64": fx.Int64,
+        "i8": fx.Int8,
+        "u8": fx.Uint8,
+        "bool": fx.Boolean,
+    }
+    AUX_TENSOR_TYPES = tuple(_TAG_TO_FLY[tag] for tag, _ in aux_tensor_specs)
+    AUX_TENSOR_NDIMS = tuple(ndim for _, ndim in aux_tensor_specs)
 
     @fx.struct
     class SharedStorage:
         kv: fx.Array[elem_numeric_cls, LDS_TOTAL_ELEMS, 16]
 
     rt_tag = f"{RESCALE_THRESHOLD:g}".replace(".", "p")
+    mod_tag = ""
+    if HAS_SCORE_MOD:
+        mod_tag += f"_sm{id(score_mod) & 0xFFFF:x}"
+    if HAS_MASK_MOD:
+        mod_tag += f"_mm{id(mask_mod) & 0xFFFF:x}"
+    if HAS_BLOCK_SPARSE:
+        mod_tag += f"_bs{SPARSE_BM}x{SPARSE_BN}f{int(HAS_FULL_BLOCKS)}"
     kernel_tag = (
-        f"fa4_fwd_gfx1201_{dtype_str}_d{HEAD_DIM}_g{GROUP_SIZE}"
+        f"fa4_fwd_gfx1201_{dtype_str}_dqk{HEAD_DIM_QK}_dv{HEAD_DIM_V}_g{GROUP_SIZE}"
         f"_bm{BLOCK_M}_bn{BLOCK_N}_wpe{waves_per_eu}_c{int(CAUSAL)}"
         f"_wl{int(HAS_WINDOW_LEFT)}_wr{int(HAS_WINDOW_RIGHT)}"
         f"_sc{int(HAS_SOFTCAP)}_sk{int(HAS_SINK)}_pg{int(PACK_GQA)}"
-        f"_lse{int(RETURN_LSE)}_rt{rt_tag}_ex{EX2_EMU_FREQ}_pk{int(PREFETCH_K)}"
+        f"_lse{int(RETURN_LSE)}_sp{int(SPLIT_KV)}_vl{int(HAS_CU_Q)}{int(HAS_CU_K)}{int(HAS_SU_Q)}{int(HAS_SU_K)}"
+        f"_ql{int(Q_IN_LDS)}_rt{rt_tag}_ex{EX2_EMU_FREQ}_pk{int(PREFETCH_K)}{mod_tag}"
     )
 
     @flyc.kernel(known_block_size=[BLOCK_SIZE, 1, 1])
@@ -239,10 +379,27 @@ def build_fa4_fwd_gfx1201_module(
         O: fx.Tensor,
         LSE: fx.Tensor,
         SINK: fx.Tensor,
+        CU_SEQLENS_Q: fx.Tensor,
+        CU_SEQLENS_K: fx.Tensor,
+        SEQUSED_Q: fx.Tensor,
+        SEQUSED_K: fx.Tensor,
+        SP_MASK_CNT: fx.Tensor,
+        SP_MASK_IDX: fx.Tensor,
+        SP_FULL_CNT: fx.Tensor,
+        SP_FULL_IDX: fx.Tensor,
+        AUX0: fx.Tensor,
+        AUX1: fx.Tensor,
+        AUX2: fx.Tensor,
+        AUX3: fx.Tensor,
+        AUX_STRIDES: fx.Tensor,
+        AUX_SCALARS_I32: fx.Tensor,
+        AUX_SCALARS_F32: fx.Tensor,
         num_heads_q: fx.Int32,
         num_heads_kv: fx.Int32,
-        seq_len_q: fx.Int32,
-        seq_len_kv: fx.Int32,
+        max_seq_len_q: fx.Int32,
+        max_seq_len_kv: fx.Int32,
+        total_q_tokens: fx.Int32,
+        num_splits: fx.Int32,
         stride_qb: fx.Int64,
         stride_qs: fx.Int64,
         stride_qh: fx.Int64,
@@ -255,6 +412,20 @@ def build_fa4_fwd_gfx1201_module(
         stride_ob: fx.Int64,
         stride_os: fx.Int64,
         stride_oh: fx.Int64,
+        stride_o_split: fx.Int64,
+        stride_lse_split: fx.Int64,
+        sp_mc_sb: fx.Int64,
+        sp_mc_sh: fx.Int64,
+        sp_mc_sm: fx.Int64,
+        sp_mi_sb: fx.Int64,
+        sp_mi_sh: fx.Int64,
+        sp_mi_sm: fx.Int64,
+        sp_fc_sb: fx.Int64,
+        sp_fc_sh: fx.Int64,
+        sp_fc_sm: fx.Int64,
+        sp_fi_sb: fx.Int64,
+        sp_fi_sh: fx.Int64,
+        sp_fi_sm: fx.Int64,
         sm_scale: fx.Float32,
         softcap_val: fx.Float32,
         window_left: fx.Int32,
@@ -265,37 +436,50 @@ def build_fa4_fwd_gfx1201_module(
         def _fmax(a, b):
             return fx.maxnumf(fx.Float32(a), fx.Float32(b))
 
-        def _as_elem_ptr(tensor, ty=elem_dtype):
-            ptr_ty = fx.PointerType.get(
-                ty.ir_type,
-                address_space=fx.AddressSpace.Global,
-            )
-            return fx.inttoptr(ptr_ty, _buf_base_i64(tensor))
+        q_elem_ptr = as_global_ptr(Q, elem_dtype)
+        k_elem_ptr = as_global_ptr(K, elem_dtype)
+        v_elem_ptr = as_global_ptr(V, elem_dtype)
+        o_elem_ptr = as_global_ptr(O, fx.Float32 if const_expr(SPLIT_KV) else elem_dtype)
+        lse_ptr = as_global_ptr(LSE, fx.Float32)
+        sink_ptr = as_global_ptr(SINK, fx.Float32)
+        cu_q_ptr = as_global_ptr(CU_SEQLENS_Q, fx.Int32)
+        cu_k_ptr = as_global_ptr(CU_SEQLENS_K, fx.Int32)
+        su_q_ptr = as_global_ptr(SEQUSED_Q, fx.Int32)
+        su_k_ptr = as_global_ptr(SEQUSED_K, fx.Int32)
 
-        def _bounds_checked_buf_ptr(ptr, num_records_bytes):
-            # OOB_SELECT=3 zero-fills reads past num_records_bytes.
-            flags = (7 << 12) | (4 << 15) | (1 << 24) | (3 << 28)
-            buf_ptr_ty = fx.PointerType.get(
-                elem_ty=ptr.element_type.ir_type,
-                address_space=fx.rocdl.TargetAddressSpace.BufferDesc,
-                alignment=ptr.alignment,
-            )
-            return fx.make_ptr(
-                buf_ptr_ty,
-                [
-                    ptr,
-                    fx.Int16(0).ir_value(),
-                    fx.Int64(num_records_bytes).ir_value(),
-                    fx.Int32(flags).ir_value(),
-                ],
-            )
+        # Build FlexAttention AuxTensorView / aux_scalars objects at compile time.
+        if const_expr(NUM_AUX_TENSORS > 0):
+            aux_raw_tensors = (AUX0, AUX1, AUX2, AUX3)
+            aux_strides_ptr = as_global_ptr(AUX_STRIDES, fx.Int64)
+            aux_views = []
+            for ai in range_constexpr(NUM_AUX_TENSORS):
+                a_ptr = as_global_ptr(aux_raw_tensors[ai], AUX_TENSOR_TYPES[ai])
+                a_ndim = AUX_TENSOR_NDIMS[ai]
+                a_strides = tuple(
+                    fx.Int64(fx.ptr_load(aux_strides_ptr + fx.Int64(ai * 4 + di)))
+                    for di in range_constexpr(a_ndim)
+                )
+                aux_views.append(AuxTensorView(a_ptr, a_strides, AUX_TENSOR_TYPES[ai], a_ndim))
+        else:
+            aux_views = None
 
-        q_elem_ptr = _as_elem_ptr(Q)
-        k_elem_ptr = _as_elem_ptr(K)
-        v_elem_ptr = _as_elem_ptr(V)
-        o_elem_ptr = _as_elem_ptr(O)
-        lse_ptr = _as_elem_ptr(LSE, fx.Float32)
-        sink_ptr = _as_elem_ptr(SINK, fx.Float32)
+        if const_expr(NUM_AUX_SCALARS > 0):
+            aux_si_ptr = as_global_ptr(AUX_SCALARS_I32, fx.Int32)
+            aux_sf_ptr = as_global_ptr(AUX_SCALARS_F32, fx.Float32)
+            aux_scalar_vals = []
+            for si in range_constexpr(NUM_AUX_SCALARS):
+                stag = aux_scalar_specs[si]
+                if const_expr(stag == "f32"):
+                    aux_scalar_vals.append(fx.Float32(fx.ptr_load(aux_sf_ptr + fx.Int64(si))))
+                elif const_expr(stag == "bool"):
+                    aux_scalar_vals.append(
+                        fx.Int32(fx.ptr_load(aux_si_ptr + fx.Int64(si))) != fx.Int32(0)
+                    )
+                else:
+                    aux_scalar_vals.append(fx.Int32(fx.ptr_load(aux_si_ptr + fx.Int64(si))))
+            aux_scalar_vals = tuple(aux_scalar_vals)
+        else:
+            aux_scalar_vals = None
 
         wmma_atom = fx.make_mma_atom(
             fx.rocdl.WMMA(WMMA_M, WMMA_N, WMMA_K, elem_dtype, fx.Float32)
@@ -341,12 +525,23 @@ def build_fa4_fwd_gfx1201_module(
             )
             return Vec(view.load())
 
-        def _store_global_v8(elem_ptr, base_idx, val):
+        def _store_global_v8_half(elem_ptr, base_idx, val):
             view = fx.make_view(
                 fx.add_offset(elem_ptr, fx.Int64(base_idx)),
                 fx.make_layout(8, 1),
             )
             view.store(Vec(val))
+
+        def _store_global_v8_f32(f32_ptr, base_idx, val_v8f32):
+            v = Vec(val_v8f32)
+            lo = Vec.from_elements([v[0], v[1], v[2], v[3]], fx.Float32)
+            hi = Vec.from_elements([v[4], v[5], v[6], v[7]], fx.Float32)
+            fx.make_view(
+                fx.add_offset(f32_ptr, fx.Int64(base_idx)), fx.make_layout(4, 1)
+            ).store(lo)
+            fx.make_view(
+                fx.add_offset(f32_ptr, fx.Int64(base_idx) + fx.Int64(4)), fx.make_layout(4, 1)
+            ).store(hi)
 
         def _pack_bf16_v8(f32_vals):
             """Pack 8 f32 values into v8bf16 via upper-16-bit bitwise truncation."""
@@ -367,7 +562,6 @@ def build_fa4_fwd_gfx1201_module(
 
         def _exp2_poly(x):
             """FA4 degree-3 Horner polynomial approximation of 2^x on VALU FMA."""
-            # Clamp to -127.0 (not -126.0) so masked entries produce exponent 0 -> exact 0.0.
             x_clamped = _fmax(x, fx.Float32(-127.0))
             xf = fx.math.floor(x_clamped)
             frac = x_clamped - xf
@@ -375,13 +569,13 @@ def build_fa4_fwd_gfx1201_module(
             p = fx.math.fma(p, frac, fx.Float32(_POLY_EX2_DEG3[2]))
             p = fx.math.fma(p, frac, fx.Float32(_POLY_EX2_DEG3[1]))
             p = fx.math.fma(p, frac, fx.Float32(_POLY_EX2_DEG3[0]))
-            # Scale by 2^floor(x) via IEEE-754 exponent bits.
             exp_i32 = (fx.Int32(xf) + fx.Int32(127)) << fx.Int32(23)
             scale_f = exp_i32.bitcast(fx.Float32)
             return p * scale_f
 
         # ---- Thread / workgroup coordinates ----
         block_id = fx.Int64(gpu.block_idx.x)
+        split_idx = fx.Int64(gpu.block_idx.y) if const_expr(SPLIT_KV) else fx.Int64(0)
         tid = fx.Int64(gpu.thread_idx.x)
         wave_id = tid // WARP_SIZE
         lane = tid % WARP_SIZE
@@ -392,30 +586,27 @@ def build_fa4_fwd_gfx1201_module(
         klane_i32 = fx.Int32(klane)
         wave_q_offset = wave_id * ROWS_PER_WAVE
 
-        seq_len_q_i64 = fx.Int64(seq_len_q)
-        seq_len_kv_i64 = fx.Int64(seq_len_kv)
+        max_sq_i64 = fx.Int64(max_seq_len_q)
+        max_skv_i64 = fx.Int64(max_seq_len_kv)
         num_heads_q_i64 = fx.Int64(num_heads_q)
         num_heads_kv_i64 = fx.Int64(num_heads_kv)
 
         if const_expr(PACK_GQA):
-            packed_seq_q = seq_len_q_i64 * fx.Int64(GROUP_SIZE)
-            num_q_tiles = (packed_seq_q + BLOCK_M - 1) // BLOCK_M
-            if const_expr(CAUSAL):
-                # Head-inner + reversed Q-tile: longest causal tiles across all
-                # heads launch first, eliminating tail load imbalance.
+            packed_max_sq = max_sq_i64 * fx.Int64(GROUP_SIZE)
+            num_q_tiles = (packed_max_sq + BLOCK_M - 1) // BLOCK_M
+            if const_expr(CAUSAL and not HAS_VARLEN_Q and not SPLIT_KV):
                 kv_head_idx = block_id % num_heads_kv_i64
                 batch_q_tile = block_id // num_heads_kv_i64
                 q_tile_linear = batch_q_tile % num_q_tiles
                 batch_idx = batch_q_tile // num_q_tiles
             else:
-                # Tile-inner: co-locate Q-tiles of the same KV head in L2 cache.
                 q_tile_linear = block_id % num_q_tiles
                 batch_head = block_id // num_q_tiles
                 kv_head_idx = batch_head % num_heads_kv_i64
                 batch_idx = batch_head // num_heads_kv_i64
         else:
-            num_q_tiles = (seq_len_q_i64 + BLOCK_M - 1) // BLOCK_M
-            if const_expr(CAUSAL):
+            num_q_tiles = (max_sq_i64 + BLOCK_M - 1) // BLOCK_M
+            if const_expr(CAUSAL and not HAS_VARLEN_Q and not SPLIT_KV):
                 q_head_block = block_id % num_heads_q_i64
                 kv_head_idx = q_head_block // fx.Int64(GROUP_SIZE)
                 batch_q_tile = block_id // num_heads_q_i64
@@ -428,591 +619,1078 @@ def build_fa4_fwd_gfx1201_module(
                 kv_head_idx = q_head_block // fx.Int64(GROUP_SIZE)
                 batch_idx = batch_head // num_heads_q_i64
 
-        if const_expr(CAUSAL):
+        if const_expr(CAUSAL and not HAS_VARLEN_Q and not SPLIT_KV):
             q_tile_idx = num_q_tiles - fx.Int64(1) - q_tile_linear
         else:
             q_tile_idx = q_tile_linear
         q_start = q_tile_idx * BLOCK_M
 
-        if const_expr(PACK_GQA):
-            packed_row = q_start + wave_q_offset + lane16
-            q_row = packed_row // fx.Int64(GROUP_SIZE)
-            q_head_idx = kv_head_idx * fx.Int64(GROUP_SIZE) + (
-                packed_row % fx.Int64(GROUP_SIZE)
-            )
-            q_tile_tok_start = q_start // fx.Int64(GROUP_SIZE)
-            q_tile_tok_end_excl = (q_start + BLOCK_M - 1) // fx.Int64(GROUP_SIZE) + 1
-            wave_tok_end_excl = (
-                q_start + wave_q_offset + ROWS_PER_WAVE - 1
-            ) // fx.Int64(GROUP_SIZE) + 1
-            q_in_bounds = packed_row < packed_seq_q
+        # ---- Per-sequence varlen resolution ----
+        if const_expr(HAS_CU_Q):
+            q_seq_start = fx.Int64(fx.ptr_load(cu_q_ptr + batch_idx))
+            if const_expr(HAS_SU_Q):
+                seq_len_q_i64 = fx.Int64(fx.ptr_load(su_q_ptr + batch_idx))
+            else:
+                q_seq_end = fx.Int64(fx.ptr_load(cu_q_ptr + (batch_idx + fx.Int64(1))))
+                seq_len_q_i64 = q_seq_end - q_seq_start
         else:
-            q_row = q_start + wave_q_offset + lane16
-            q_head_idx = q_head_block
-            q_tile_tok_start = q_start
-            q_tile_tok_end_excl = q_start + BLOCK_M
-            wave_tok_end_excl = q_start + wave_q_offset + ROWS_PER_WAVE
-            q_in_bounds = q_row < seq_len_q_i64
+            q_seq_start = fx.Int64(0)
+            if const_expr(HAS_SU_Q):
+                seq_len_q_i64 = fx.Int64(fx.ptr_load(su_q_ptr + batch_idx))
+            else:
+                seq_len_q_i64 = max_sq_i64
 
-        q_row_i32 = fx.Int32(q_row)
-        q_row_safe = q_in_bounds.select(q_row, fx.Int64(0))
-        q_head_safe = q_in_bounds.select(q_head_idx, fx.Int64(0))
+        if const_expr(HAS_CU_K):
+            k_seq_start = fx.Int64(fx.ptr_load(cu_k_ptr + batch_idx))
+            if const_expr(HAS_SU_K):
+                seq_len_kv_i64 = fx.Int64(fx.ptr_load(su_k_ptr + batch_idx))
+            else:
+                k_seq_end = fx.Int64(fx.ptr_load(cu_k_ptr + (batch_idx + fx.Int64(1))))
+                seq_len_kv_i64 = k_seq_end - k_seq_start
+        else:
+            k_seq_start = fx.Int64(0)
+            if const_expr(HAS_SU_K):
+                seq_len_kv_i64 = fx.Int64(fx.ptr_load(su_k_ptr + batch_idx))
+            else:
+                seq_len_kv_i64 = max_skv_i64
 
-        # ---- Per-(batch, kv_head) hardware bounds-checked V# descriptors for K and V ----
-        # Using a per-(batch, kv_head) slice base + OOB_SELECT=3 guarantees branch-free
-        # zero-fill for any unaligned seq_len_kv and any strided BSHD view (zero HBM padding!).
-        k_bh_off = batch_idx * stride_kb + kv_head_idx * stride_kh
-        v_bh_off = batch_idx * stride_vb + kv_head_idx * stride_vh
-        k_max_elems = (seq_len_kv_i64 - fx.Int64(1)) * stride_ks + fx.Int64(HEAD_DIM)
-        v_max_elems = (seq_len_kv_i64 - fx.Int64(1)) * stride_vs + fx.Int64(HEAD_DIM)
+        seq_len_q_i32 = fx.Int32(seq_len_q_i64)
+        seq_len_kv_i32 = fx.Int32(seq_len_kv_i64)
 
-        k_buf_ptr = _bounds_checked_buf_ptr(
-            fx.add_offset(k_elem_ptr, k_bh_off),
-            k_max_elems * fx.Int64(2),
-        )
-        v_buf_ptr = _bounds_checked_buf_ptr(
-            fx.add_offset(v_elem_ptr, v_bh_off),
-            v_max_elems * fx.Int64(2),
-        )
+        if const_expr(PACK_GQA):
+            active_q_rows = seq_len_q_i64 * fx.Int64(GROUP_SIZE)
+        else:
+            active_q_rows = seq_len_q_i64
 
-        # ---- Cooperative global K/V loaders & LDS storers ----
-        def coop_load_kv_global(buf_ptr, stride_s, oob_elem, tile_start):
-            tile_start_i64 = fx.Int64(tile_start)
-            vecs = []
-            for batch in range_constexpr(NUM_BATCHES_KV):
-                linear_chunk = tid + fx.Int64(batch * BLOCK_SIZE)
-                lds_row = linear_chunk // THREADS_PER_ROW_LOAD
-                load_lane = linear_chunk % THREADS_PER_ROW_LOAD
-                load_col = load_lane * VEC_WIDTH
-                if const_expr(KV_NEEDS_GUARD):
-                    chunk_valid = linear_chunk < fx.Int64(NUM_KV_CHUNKS)
-                    row_idx = tile_start_i64 + lds_row
-                    in_range = chunk_valid & (row_idx < seq_len_kv_i64)
-                else:
+        # Workgroup-uniform early-exit condition for ragged varlen batches.
+        q_tile_active = q_start < active_q_rows
+
+        def _run_workgroup_body():
+            if const_expr(PACK_GQA):
+                packed_row = q_start + wave_q_offset + lane16
+                q_row = packed_row // fx.Int64(GROUP_SIZE)
+                q_head_idx = kv_head_idx * fx.Int64(GROUP_SIZE) + (
+                    packed_row % fx.Int64(GROUP_SIZE)
+                )
+                q_tile_tok_start = q_start // fx.Int64(GROUP_SIZE)
+                q_tile_tok_end_excl = (q_start + BLOCK_M - 1) // fx.Int64(GROUP_SIZE) + 1
+                wave_tok_end_excl = (
+                    q_start + wave_q_offset + ROWS_PER_WAVE - 1
+                ) // fx.Int64(GROUP_SIZE) + 1
+                q_in_bounds = packed_row < active_q_rows
+            else:
+                q_row = q_start + wave_q_offset + lane16
+                q_head_idx = q_head_block
+                q_tile_tok_start = q_start
+                q_tile_tok_end_excl = q_start + BLOCK_M
+                wave_tok_end_excl = q_start + wave_q_offset + ROWS_PER_WAVE
+                q_in_bounds = q_row < seq_len_q_i64
+
+            q_row_i32 = fx.Int32(q_row)
+            q_head_i32 = fx.Int32(q_head_idx)
+            batch_idx_i32 = fx.Int32(batch_idx)
+            q_row_safe = q_in_bounds.select(q_row, fx.Int64(0))
+            q_head_safe = q_in_bounds.select(q_head_idx, fx.Int64(0))
+
+            # ---- Per-(batch, kv_head) hardware bounds-checked V# descriptors for K and V ----
+            has_kv = seq_len_kv_i64 > fx.Int64(0)
+            if const_expr(HAS_CU_K):
+                k_bh_off_raw = k_seq_start * stride_ks + kv_head_idx * stride_kh
+                v_bh_off_raw = k_seq_start * stride_vs + kv_head_idx * stride_vh
+            else:
+                k_bh_off_raw = batch_idx * stride_kb + kv_head_idx * stride_kh
+                v_bh_off_raw = batch_idx * stride_vb + kv_head_idx * stride_vh
+            k_bh_off = has_kv.select(k_bh_off_raw, fx.Int64(0))
+            v_bh_off = has_kv.select(v_bh_off_raw, fx.Int64(0))
+            k_max_elems = has_kv.select(
+                (seq_len_kv_i64 - fx.Int64(1)) * stride_ks + fx.Int64(HEAD_DIM_QK),
+                fx.Int64(0),
+            )
+            v_max_elems = has_kv.select(
+                (seq_len_kv_i64 - fx.Int64(1)) * stride_vs + fx.Int64(HEAD_DIM_V),
+                fx.Int64(0),
+            )
+
+            k_buf_ptr = bounds_checked_buf_ptr(
+                fx.add_offset(k_elem_ptr, k_bh_off),
+                k_max_elems * fx.Int64(2),
+            )
+            v_buf_ptr = bounds_checked_buf_ptr(
+                fx.add_offset(v_elem_ptr, v_bh_off),
+                v_max_elems * fx.Int64(2),
+            )
+
+            # ---- Cooperative global K/V loaders & LDS storers ----
+            def coop_load_k_global(tile_start):
+                tile_start_i64 = fx.Int64(tile_start)
+                vecs = []
+                for batch in range_constexpr(NUM_BATCHES_K):
+                    linear_chunk = tid + fx.Int64(batch * BLOCK_SIZE)
+                    lds_row = linear_chunk // THREADS_PER_ROW_K
+                    load_lane = linear_chunk % THREADS_PER_ROW_K
+                    load_col = load_lane * VEC_WIDTH
                     row_idx = tile_start_i64 + lds_row
                     in_range = row_idx < seq_len_kv_i64
-                elem_off = in_range.select(row_idx * stride_s + load_col, oob_elem)
-                vecs.append(_load_global_v8(buf_ptr, elem_off))
-            return vecs
+                    if const_expr(K_NEEDS_GUARD):
+                        in_range = in_range & (linear_chunk < fx.Int64(NUM_K_CHUNKS))
+                    if const_expr(CHECK_HDIM_QK_OOB):
+                        in_range = in_range & (load_col < fx.Int64(HEAD_DIM_QK))
+                    elem_off = in_range.select(row_idx * stride_ks + load_col, k_max_elems)
+                    vecs.append(_load_global_v8(k_buf_ptr, elem_off))
+                return vecs
 
-        def coop_store_k_lds(vecs):
-            for batch in range_constexpr(NUM_BATCHES_KV):
-                linear_chunk_i32 = tid_i32 + fx.Int32(batch * BLOCK_SIZE)
-                lds_row = linear_chunk_i32 // fx.Int32(THREADS_PER_ROW_LOAD)
-                load_lane = linear_chunk_i32 % fx.Int32(THREADS_PER_ROW_LOAD)
-                load_col = load_lane * fx.Int32(VEC_WIDTH)
-                lds_idx = lds_row * fx.Int32(K_STRIDE) + load_col
-                if const_expr(KV_NEEDS_GUARD):
-                    if linear_chunk_i32 < fx.Int32(NUM_KV_CHUNKS):
+            def coop_store_k_lds(vecs):
+                k_base_i32 = fx.Int32(LDS_K_BASE)
+                for batch in range_constexpr(NUM_BATCHES_K):
+                    linear_chunk_i32 = tid_i32 + fx.Int32(batch * BLOCK_SIZE)
+                    lds_row = linear_chunk_i32 // fx.Int32(THREADS_PER_ROW_K)
+                    load_lane = linear_chunk_i32 % fx.Int32(THREADS_PER_ROW_K)
+                    load_col = load_lane * fx.Int32(VEC_WIDTH)
+                    lds_idx = k_base_i32 + lds_row * fx.Int32(K_STRIDE) + load_col
+                    if const_expr(K_NEEDS_GUARD):
+                        if linear_chunk_i32 < fx.Int32(NUM_K_CHUNKS):
+                            lds_store(lds_idx, vecs[batch])
+                    else:
                         lds_store(lds_idx, vecs[batch])
-                else:
-                    lds_store(lds_idx, vecs[batch])
 
-        def coop_store_v_lds_transposed(vecs):
-            """Pack adjacent kv_row pairs in-wave and store V_T[d, kv] via ds_store_b32."""
-            c_shuf_row = fx.Int32(THREADS_PER_ROW_LOAD)
-            c_w32 = fx.Int32(WARP_SIZE)
-            c_mask_lo = fx.Int32(0xFFFF)
-            c_mask_hi = fx.Int32(0xFFFF0000)
-            c_shift16 = fx.Int32(16)
-            is_odd_lane = (fx.Int32(lane) & c_shuf_row) != fx.Int32(0)
-            d_half_off = is_odd_lane.select(fx.Int32(4), fx.Int32(0))
-            v_base_i32 = fx.Int32(LDS_V_BASE_I32)
+            # Universal row-pair V loader: adjacent lanes (2k, 2k+1) hold identical d-cols
+            # for adjacent KV rows (2r, 2r+1) so shuffle_xor(1, 32) works for EVERY D_v!
+            def coop_load_v_global(tile_start):
+                tile_start_i64 = fx.Int64(tile_start)
+                is_odd_i64 = tid & fx.Int64(1)
+                vecs = []
+                for batch in range_constexpr(NUM_BATCHES_V):
+                    linear_chunk = tid + fx.Int64(batch * BLOCK_SIZE)
+                    pair_idx = linear_chunk >> fx.Int64(1)
+                    kv_pair = pair_idx // THREADS_PER_ROW_V
+                    load_lane = pair_idx % THREADS_PER_ROW_V
+                    lds_row = kv_pair * fx.Int64(2) + is_odd_i64
+                    load_col = load_lane * VEC_WIDTH
+                    row_idx = tile_start_i64 + lds_row
+                    in_range = row_idx < seq_len_kv_i64
+                    if const_expr(V_NEEDS_GUARD):
+                        in_range = in_range & (linear_chunk < fx.Int64(NUM_V_CHUNKS))
+                    if const_expr(CHECK_HDIM_V_OOB):
+                        in_range = in_range & (load_col < fx.Int64(HEAD_DIM_V))
+                    elem_off = in_range.select(row_idx * stride_vs + load_col, v_max_elems)
+                    vecs.append(_load_global_v8(v_buf_ptr, elem_off))
+                return vecs
 
-            for batch in range_constexpr(NUM_BATCHES_KV):
-                linear_chunk = tid + fx.Int64(batch * BLOCK_SIZE)
-                lds_row = linear_chunk // THREADS_PER_ROW_LOAD
-                load_lane = linear_chunk % THREADS_PER_ROW_LOAD
-                load_col = fx.Int32(load_lane * VEC_WIDTH)
+            def coop_store_v_lds_transposed(vecs):
+                """Pack adjacent kv_row pairs via 1-cycle quad shuffle_xor(1, 32) and store V_T[d, kv]."""
+                c_shuf_1 = fx.Int32(1)
+                c_w32 = fx.Int32(WARP_SIZE)
+                c_mask_lo = fx.Int32(0xFFFF)
+                c_mask_hi = fx.Int32(0xFFFF0000)
+                c_shift16 = fx.Int32(16)
+                is_odd_lane = (fx.Int32(lane) & c_shuf_1) != fx.Int32(0)
+                d_half_off = is_odd_lane.select(fx.Int32(4), fx.Int32(0))
+                v_base_i32 = fx.Int32(LDS_V_BASE_I32)
 
-                # Cast v8{bf16,f16} -> v4i32: dw[k] holds (d_{2k}, d_{2k+1})
-                v_i32 = Vec(vecs[batch]).bitcast(fx.Int32)
-                dw0, dw1, dw2, dw3 = v_i32[0], v_i32[1], v_i32[2], v_i32[3]
+                for batch in range_constexpr(NUM_BATCHES_V):
+                    linear_chunk_i32 = tid_i32 + fx.Int32(batch * BLOCK_SIZE)
+                    pair_idx_i32 = linear_chunk_i32 >> fx.Int32(1)
+                    kv_pair = pair_idx_i32 // fx.Int32(THREADS_PER_ROW_V)
+                    load_lane = pair_idx_i32 % fx.Int32(THREADS_PER_ROW_V)
+                    load_col = load_lane * fx.Int32(VEC_WIDTH)
 
-                # Exchange 2 dwords with peer lane holding adjacent kv_row (even <-> odd).
-                send0 = is_odd_lane.select(dw0, dw2)
-                send1 = is_odd_lane.select(dw1, dw3)
-                recv0 = fx.Int32(send0).shuffle_xor(c_shuf_row, c_w32)
-                recv1 = fx.Int32(send1).shuffle_xor(c_shuf_row, c_w32)
+                    v_i32 = Vec(vecs[batch]).bitcast(fx.Int32)
+                    dw0, dw1, dw2, dw3 = v_i32[0], v_i32[1], v_i32[2], v_i32[3]
 
-                ev0 = is_odd_lane.select(recv0, dw0)
-                od0 = is_odd_lane.select(dw2, recv0)
-                ev1 = is_odd_lane.select(recv1, dw1)
-                od1 = is_odd_lane.select(dw3, recv1)
+                    send0 = is_odd_lane.select(dw0, dw2)
+                    send1 = is_odd_lane.select(dw1, dw3)
+                    recv0 = fx.Int32(send0).shuffle_xor(c_shuf_1, c_w32)
+                    recv1 = fx.Int32(send1).shuffle_xor(c_shuf_1, c_w32)
 
-                w0 = (ev0 & c_mask_lo) | (od0 << c_shift16)
-                w1 = ev0.shrui(c_shift16) | (od0 & c_mask_hi)
-                w2 = (ev1 & c_mask_lo) | (od1 << c_shift16)
-                w3 = ev1.shrui(c_shift16) | (od1 & c_mask_hi)
+                    ev0 = is_odd_lane.select(recv0, dw0)
+                    od0 = is_odd_lane.select(dw2, recv0)
+                    ev1 = is_odd_lane.select(recv1, dw1)
+                    od1 = is_odd_lane.select(dw3, recv1)
 
-                kv_pair = fx.Int32(lds_row) >> fx.Int32(1)
-                d_base = load_col + d_half_off
-                # Every 8 d-rows add +4 dwords (16B) bank stagger pad.
-                stagger = (load_col >> fx.Int32(3)) * fx.Int32(4)
-                row0_off = v_base_i32 + d_base * fx.Int32(V_T_STRIDE_I32) + stagger + kv_pair
+                    w0 = (ev0 & c_mask_lo) | (od0 << c_shift16)
+                    w1 = ev0.shrui(c_shift16) | (od0 & c_mask_hi)
+                    w2 = (ev1 & c_mask_lo) | (od1 << c_shift16)
+                    w3 = ev1.shrui(c_shift16) | (od1 & c_mask_hi)
 
-                if const_expr(KV_NEEDS_GUARD):
-                    if linear_chunk < fx.Int64(NUM_KV_CHUNKS):
+                    d_base = load_col + d_half_off
+                    stagger = (load_col >> fx.Int32(3)) * fx.Int32(4)
+                    row0_off = (
+                        v_base_i32
+                        + d_base * fx.Int32(V_T_STRIDE_I32)
+                        + stagger
+                        + kv_pair
+                    )
+
+                    if const_expr(V_NEEDS_GUARD):
+                        if linear_chunk_i32 < fx.Int32(NUM_V_CHUNKS):
+                            fx.ptr_store(w0, lds_i32_ptr + row0_off)
+                            fx.ptr_store(w1, lds_i32_ptr + (row0_off + fx.Int32(V_T_STRIDE_I32)))
+                            fx.ptr_store(w2, lds_i32_ptr + (row0_off + fx.Int32(2 * V_T_STRIDE_I32)))
+                            fx.ptr_store(w3, lds_i32_ptr + (row0_off + fx.Int32(3 * V_T_STRIDE_I32)))
+                    else:
                         fx.ptr_store(w0, lds_i32_ptr + row0_off)
                         fx.ptr_store(w1, lds_i32_ptr + (row0_off + fx.Int32(V_T_STRIDE_I32)))
                         fx.ptr_store(w2, lds_i32_ptr + (row0_off + fx.Int32(2 * V_T_STRIDE_I32)))
                         fx.ptr_store(w3, lds_i32_ptr + (row0_off + fx.Int32(3 * V_T_STRIDE_I32)))
-                else:
-                    fx.ptr_store(w0, lds_i32_ptr + row0_off)
-                    fx.ptr_store(w1, lds_i32_ptr + (row0_off + fx.Int32(V_T_STRIDE_I32)))
-                    fx.ptr_store(w2, lds_i32_ptr + (row0_off + fx.Int32(2 * V_T_STRIDE_I32)))
-                    fx.ptr_store(w3, lds_i32_ptr + (row0_off + fx.Int32(3 * V_T_STRIDE_I32)))
 
-        def _load_v_transposed(st_kv_base_val, pks_val, dc_val):
-            """Single 128-bit ds_load_b128 from transposed bank-staggered V_T[d, kv]."""
-            d_pos = fx.Int32(dc_val * D_CHUNK) + lane16_i32
-            stagger_elems = (d_pos >> fx.Int32(3)) << fx.Int32(3)
-            kv_col = (
-                fx.Int32(st_kv_base_val + pks_val * PV_K_STEP)
+            def coop_load_and_store_k_lds_streaming(tile_start):
+                """Low-VGPR K global->LDS staging (runtime loop, 1 batch live) for D=256."""
+                tile_start_i64 = fx.Int64(tile_start)
+                k_base_i32 = fx.Int32(LDS_K_BASE)
+                for b_iv in range(fx.Int64(0), fx.Int64(NUM_BATCHES_K), fx.Int64(1)):
+                    b_i64 = fx.Int64(b_iv)
+                    linear_chunk = tid + b_i64 * fx.Int64(BLOCK_SIZE)
+                    lds_row = linear_chunk // THREADS_PER_ROW_K
+                    load_lane = linear_chunk % THREADS_PER_ROW_K
+                    load_col = load_lane * VEC_WIDTH
+                    row_idx = tile_start_i64 + lds_row
+                    in_range = row_idx < seq_len_kv_i64
+                    if const_expr(K_NEEDS_GUARD):
+                        in_range = in_range & (linear_chunk < fx.Int64(NUM_K_CHUNKS))
+                    if const_expr(CHECK_HDIM_QK_OOB):
+                        in_range = in_range & (load_col < fx.Int64(HEAD_DIM_QK))
+                    elem_off = in_range.select(row_idx * stride_ks + load_col, k_max_elems)
+                    vec = _load_global_v8(k_buf_ptr, elem_off)
+                    lds_idx = (
+                        k_base_i32
+                        + fx.Int32(lds_row) * fx.Int32(K_STRIDE)
+                        + fx.Int32(load_col)
+                    )
+                    if const_expr(K_NEEDS_GUARD):
+                        if linear_chunk < fx.Int64(NUM_K_CHUNKS):
+                            lds_store(lds_idx, vec)
+                    else:
+                        lds_store(lds_idx, vec)
+
+            def coop_load_and_store_v_lds_streaming(tile_start):
+                """Low-VGPR V global->LDS transposed staging (runtime loop, 1 batch live) for D=256."""
+                tile_start_i64 = fx.Int64(tile_start)
+                is_odd_i64 = tid & fx.Int64(1)
+                c_shuf_1 = fx.Int32(1)
+                c_w32 = fx.Int32(WARP_SIZE)
+                c_mask_lo = fx.Int32(0xFFFF)
+                c_mask_hi = fx.Int32(0xFFFF0000)
+                c_shift16 = fx.Int32(16)
+                is_odd_lane = (fx.Int32(lane) & c_shuf_1) != fx.Int32(0)
+                d_half_off = is_odd_lane.select(fx.Int32(4), fx.Int32(0))
+                v_base_i32 = fx.Int32(LDS_V_BASE_I32)
+
+                for b_iv in range(fx.Int64(0), fx.Int64(NUM_BATCHES_V), fx.Int64(1)):
+                    b_i64 = fx.Int64(b_iv)
+                    linear_chunk = tid + b_i64 * fx.Int64(BLOCK_SIZE)
+                    pair_idx = linear_chunk >> fx.Int64(1)
+                    kv_pair = pair_idx // THREADS_PER_ROW_V
+                    load_lane = pair_idx % THREADS_PER_ROW_V
+                    lds_row = kv_pair * fx.Int64(2) + is_odd_i64
+                    load_col = load_lane * VEC_WIDTH
+                    row_idx = tile_start_i64 + lds_row
+                    in_range = row_idx < seq_len_kv_i64
+                    if const_expr(V_NEEDS_GUARD):
+                        in_range = in_range & (linear_chunk < fx.Int64(NUM_V_CHUNKS))
+                    if const_expr(CHECK_HDIM_V_OOB):
+                        in_range = in_range & (load_col < fx.Int64(HEAD_DIM_V))
+                    elem_off = in_range.select(row_idx * stride_vs + load_col, v_max_elems)
+                    vec = _load_global_v8(v_buf_ptr, elem_off)
+
+                    v_i32 = Vec(vec).bitcast(fx.Int32)
+                    dw0, dw1, dw2, dw3 = v_i32[0], v_i32[1], v_i32[2], v_i32[3]
+
+                    send0 = is_odd_lane.select(dw0, dw2)
+                    send1 = is_odd_lane.select(dw1, dw3)
+                    recv0 = fx.Int32(send0).shuffle_xor(c_shuf_1, c_w32)
+                    recv1 = fx.Int32(send1).shuffle_xor(c_shuf_1, c_w32)
+
+                    ev0 = is_odd_lane.select(recv0, dw0)
+                    od0 = is_odd_lane.select(dw2, recv0)
+                    ev1 = is_odd_lane.select(recv1, dw1)
+                    od1 = is_odd_lane.select(dw3, recv1)
+
+                    w0 = (ev0 & c_mask_lo) | (od0 << c_shift16)
+                    w1 = ev0.shrui(c_shift16) | (od0 & c_mask_hi)
+                    w2 = (ev1 & c_mask_lo) | (od1 << c_shift16)
+                    w3 = ev1.shrui(c_shift16) | (od1 & c_mask_hi)
+
+                    load_col_i32 = fx.Int32(load_col)
+                    d_base = load_col_i32 + d_half_off
+                    stagger = (load_col_i32 >> fx.Int32(3)) * fx.Int32(4)
+                    row0_off = (
+                        v_base_i32
+                        + d_base * fx.Int32(V_T_STRIDE_I32)
+                        + stagger
+                        + fx.Int32(kv_pair)
+                    )
+                    if const_expr(V_NEEDS_GUARD):
+                        if linear_chunk < fx.Int64(NUM_V_CHUNKS):
+                            fx.ptr_store(w0, lds_i32_ptr + row0_off)
+                            fx.ptr_store(w1, lds_i32_ptr + (row0_off + fx.Int32(V_T_STRIDE_I32)))
+                            fx.ptr_store(w2, lds_i32_ptr + (row0_off + fx.Int32(2 * V_T_STRIDE_I32)))
+                            fx.ptr_store(w3, lds_i32_ptr + (row0_off + fx.Int32(3 * V_T_STRIDE_I32)))
+                    else:
+                        fx.ptr_store(w0, lds_i32_ptr + row0_off)
+                        fx.ptr_store(w1, lds_i32_ptr + (row0_off + fx.Int32(V_T_STRIDE_I32)))
+                        fx.ptr_store(w2, lds_i32_ptr + (row0_off + fx.Int32(2 * V_T_STRIDE_I32)))
+                        fx.ptr_store(w3, lds_i32_ptr + (row0_off + fx.Int32(3 * V_T_STRIDE_I32)))
+
+            # Single lane-invariant base VGPRs for LDS loads so LLVM folds all
+            # dc / ks / st offsets into 16-bit immediate ds_load_b128 offsets
+            # (eliminating ~30+ LICM-hoisted address VGPRs at D=256!).
+            v_lds_lane_base = (
+                fx.Int32(LDS_V_BASE)
+                + lane16_i32 * fx.Int32(V_T_STRIDE)
+                + ((lane16_i32 >> fx.Int32(3)) << fx.Int32(3))
                 + klane_i32 * fx.Int32(WMMA_LANE_K)
             )
-            v_lds_idx = (
-                fx.Int32(LDS_V_BASE)
-                + d_pos * fx.Int32(V_T_STRIDE)
-                + stagger_elems
-                + kv_col
-            )
-            return Vec(lds_load(v_lds_idx, 8))
+            V_CHUNK_LDS_STEP = D_CHUNK * V_T_STRIDE + (D_CHUNK // 8) * 8
 
-        # ---- Load Q tile into VGPRs (held resident across all KV tiles) ----
-        q_row_base_off = (
-            batch_idx * stride_qb + q_row_safe * stride_qs + q_head_safe * stride_qh
-        )
-        c_zero_v8half = Vec.filled(8, 0.0, elem_dtype)
-        q_b_packs = []
-        for ks in range_constexpr(K_STEPS_QK):
-            q_col = fx.Int64(ks * K_STEP_QK) + klane * WMMA_LANE_K
-            raw = _load_global_v8(q_elem_ptr, q_row_base_off + q_col)
-            q_b_packs.append(q_in_bounds.select(raw, c_zero_v8half))
-
-        # ---- Constants & softmax scaling ----
-        # Use a finite large-negative sentinel (-1e30) internally so fast_fp_math
-        # (ninf/nnan) can never constant-fold empty-row checks or produce (-inf)-(-inf)=NaN.
-        c_neg_inf = fx.Float32(float("-inf"))
-        c_neg_large = fx.Float32(-1.0e30)
-        c_empty_thresh = fx.Float32(-1.0e29)
-        c_zero_f = fx.Float32(0.0)
-        c_one_f = fx.Float32(1.0)
-        c_log2e = fx.Float32(_LOG2E)
-        c_ln2 = fx.Float32(_LN2)
-        c_zero_v8f32 = Vec.filled(8, 0.0, fx.Float32)
-        width_i32 = fx.Int32(WARP_SIZE)
-        shuf_16_i32 = fx.Int32(16)
-
-        if const_expr(HAS_SOFTCAP):
-            # Apply S_cap = softcap * tanh(S * sm_scale / softcap);
-            # then softmax uses eff_scale_log2 = LOG2E directly on S_cap.
-            pre_tanh_scale = (sm_scale / softcap_val) * fx.Float32(2.0 * _LOG2E)
-            eff_scale_log2 = c_log2e
-        else:
-            eff_scale_log2 = sm_scale * c_log2e
-
-        def reduction_peer(v_f32):
-            return fx.Float32(v_f32).shuffle_xor(shuf_16_i32, width_i32)
-
-        # ---- Bottom-right causal & sliding-window KV loop bounds ----
-        # Diagonal for query token i is key position (i + causal_offset).
-        causal_offset_i64 = seq_len_kv_i64 - seq_len_q_i64
-        causal_offset_i32 = fx.Int32(causal_offset_i64)
-        q_diag_i32 = q_row_i32 + causal_offset_i32
-
-        if const_expr(HAS_WINDOW_LEFT):
-            win_left_i64 = fx.Int64(window_left)
-            raw_kv_min = q_tile_tok_start + causal_offset_i64 - win_left_i64
-            clamped_min = (raw_kv_min > fx.Int64(0)).select(raw_kv_min, fx.Int64(0))
-            kv_tile_min = (clamped_min // fx.Int64(BLOCK_N)) * fx.Int64(BLOCK_N)
-            col_min_i32 = q_diag_i32 - window_left
-            # Largest col_min across the whole Q tile (at its last token).
-            tile_max_col_min_i32 = (
-                fx.Int32(q_tile_tok_end_excl - fx.Int64(1))
-                + causal_offset_i32
-                - window_left
-            )
-            wave_kv_min_i32 = (
-                fx.Int32(q_start + wave_q_offset) // fx.Int32(GROUP_SIZE)
-                if const_expr(PACK_GQA)
-                else fx.Int32(q_start + wave_q_offset)
-            ) + causal_offset_i32 - window_left
-        else:
-            kv_tile_min = fx.Int64(0)
-            col_min_i32 = fx.Int32(0)
-
-        if const_expr(HAS_WINDOW_RIGHT):
-            win_right_i64 = fx.Int64(window_right)
-            raw_kv_max = (
-                (q_tile_tok_end_excl - fx.Int64(1))
-                + causal_offset_i64
-                + win_right_i64
-                + fx.Int64(1)
-            )
-            pos_kv_max = (raw_kv_max > fx.Int64(0)).select(raw_kv_max, fx.Int64(0))
-            kv_tile_max = (pos_kv_max < seq_len_kv_i64).select(
-                pos_kv_max, seq_len_kv_i64
-            )
-            col_max_i32 = q_diag_i32 + window_right
-            tile_min_col_max_i32 = (
-                fx.Int32(q_tile_tok_start) + causal_offset_i32 + window_right
-            )
-            wave_kv_limit_i32 = (
-                fx.Int32(wave_tok_end_excl - fx.Int64(1))
-                + causal_offset_i32
-                + window_right
-                + fx.Int32(1)
-            )
-        else:
-            kv_tile_max = seq_len_kv_i64
-            col_max_i32 = seq_len_kv - fx.Int32(1)
-
-        # Ensure kv_tile_min <= kv_tile_max so range executes 0 times when empty.
-        kv_tile_min_clamped = (kv_tile_min < kv_tile_max).select(
-            kv_tile_min, kv_tile_max
-        )
-
-        # ---- Prologue K prefetch ----
-        if const_expr(PREFETCH_K):
-            k_vecs_init = coop_load_kv_global(
-                k_buf_ptr, stride_ks, k_max_elems, kv_tile_min_clamped
-            )
-
-        init_args = [c_neg_large, c_zero_f]
-        for _ in range_constexpr(D_CHUNKS):
-            init_args.append(c_zero_v8f32)
-        if const_expr(PREFETCH_K):
-            for bi in range_constexpr(NUM_BATCHES_KV):
-                init_args.append(k_vecs_init[bi])
-
-        # ---- Main KV tile loop ----
-        for kv_block_start, inner_iter_args in range(
-            kv_tile_min_clamped, kv_tile_max, fx.Int64(BLOCK_N), init=init_args
-        ):
-            m_running = inner_iter_args[0]
-            l_running = inner_iter_args[1]
-            o_accs = [inner_iter_args[2 + i] for i in range_constexpr(D_CHUNKS)]
-
-            if const_expr(PREFETCH_K):
-                k_vecs_cur = [
-                    inner_iter_args[2 + D_CHUNKS + bi]
-                    for bi in range_constexpr(NUM_BATCHES_KV)
-                ]
-            else:
-                k_vecs_cur = coop_load_kv_global(
-                    k_buf_ptr, stride_ks, k_max_elems, kv_block_start
+            def _load_v_transposed(st_kv_base_val, pks_val, dc_val):
+                """Single 128-bit ds_load_b128 from transposed bank-staggered V_T[d, kv]."""
+                const_off = (
+                    dc_val * V_CHUNK_LDS_STEP
+                    + st_kv_base_val
+                    + pks_val * PV_K_STEP
                 )
+                return Vec(lds_load(v_lds_lane_base + fx.Int32(const_off), 8))
 
-            # Stage K tile in LDS and synchronize.
-            coop_store_k_lds(k_vecs_cur)
-            gpu.barrier()
+            # ---- Load Q tile into VGPRs (or LDS when Q_IN_LDS=True for D=256) ----
+            if const_expr(HAS_CU_Q):
+                q_row_base_off = (q_seq_start + q_row_safe) * stride_qs + q_head_safe * stride_qh
+            else:
+                q_row_base_off = (
+                    batch_idx * stride_qb + q_row_safe * stride_qs + q_head_safe * stride_qh
+                )
+            c_zero_v8half = Vec.filled(8, 0.0, elem_dtype)
+            q_lds_lane_base = (
+                (fx.Int32(wave_q_offset) + lane16_i32) * fx.Int32(Q_STRIDE)
+                + klane_i32 * fx.Int32(WMMA_LANE_K)
+            )
+            q_b_packs = []
+            for ks in range_constexpr(K_STEPS_QK):
+                q_col = fx.Int64(ks * K_STEP_QK) + klane * WMMA_LANE_K
+                if const_expr(CHECK_HDIM_QK_OOB and (ks + 1) * K_STEP_QK > HEAD_DIM_QK):
+                    q_col_ok = q_col < fx.Int64(HEAD_DIM_QK)
+                    q_col_safe = q_col_ok.select(q_col, fx.Int64(0))
+                    raw = _load_global_v8(q_elem_ptr, q_row_base_off + q_col_safe)
+                    q_val = (q_in_bounds & q_col_ok).select(raw, c_zero_v8half)
+                else:
+                    raw = _load_global_v8(q_elem_ptr, q_row_base_off + q_col)
+                    q_val = q_in_bounds.select(raw, c_zero_v8half)
+                if const_expr(Q_IN_LDS):
+                    lds_store(q_lds_lane_base + fx.Int32(ks * K_STEP_QK), q_val)
+                else:
+                    q_b_packs.append(q_val)
 
-            # Launch V global load asynchronously — overlaps with GEMM1 + Softmax!
-            v_vecs_cur = coop_load_kv_global(
-                v_buf_ptr, stride_vs, v_max_elems, kv_block_start
+            if const_expr(Q_IN_LDS):
+                gpu.barrier()
+
+            def _get_q_step(ks_val):
+                if const_expr(Q_IN_LDS):
+                    return Vec(lds_load(q_lds_lane_base + fx.Int32(ks_val * K_STEP_QK), 8))
+                return q_b_packs[ks_val]
+
+            # ---- Constants & softmax scaling ----
+            c_neg_inf = fx.Float32(float("-inf"))
+            c_neg_large = fx.Float32(-1.0e30)
+            c_empty_thresh = fx.Float32(-1.0e29)
+            c_zero_f = fx.Float32(0.0)
+            c_one_f = fx.Float32(1.0)
+            c_log2e = fx.Float32(LOG2E)
+            c_ln2 = fx.Float32(LN2)
+            c_zero_v8f32 = Vec.filled(8, 0.0, fx.Float32)
+            width_i32 = fx.Int32(WARP_SIZE)
+            shuf_16_i32 = fx.Int32(16)
+
+            if const_expr(HAS_SOFTCAP):
+                pre_tanh_scale = (sm_scale / softcap_val) * fx.Float32(2.0 * LOG2E)
+                eff_scale_log2 = c_log2e
+            elif const_expr(HAS_SCORE_MOD):
+                eff_scale_log2 = c_log2e
+            else:
+                eff_scale_log2 = sm_scale * c_log2e
+
+            def reduction_peer(v_f32):
+                return fx.Float32(v_f32).shuffle_xor(shuf_16_i32, width_i32)
+
+            # ---- Bottom-right causal & sliding-window KV loop bounds ----
+            causal_offset_i64 = seq_len_kv_i64 - seq_len_q_i64
+            causal_offset_i32 = fx.Int32(causal_offset_i64)
+            q_diag_i32 = q_row_i32 + causal_offset_i32
+
+            if const_expr(HAS_WINDOW_LEFT):
+                win_left_i64 = fx.Int64(window_left)
+                raw_kv_min = q_tile_tok_start + causal_offset_i64 - win_left_i64
+                clamped_min = (raw_kv_min > fx.Int64(0)).select(raw_kv_min, fx.Int64(0))
+                kv_tile_min = (clamped_min // fx.Int64(BLOCK_N)) * fx.Int64(BLOCK_N)
+                col_min_i32 = q_diag_i32 - window_left
+                tile_max_col_min_i32 = (
+                    fx.Int32(q_tile_tok_end_excl - fx.Int64(1))
+                    + causal_offset_i32
+                    - window_left
+                )
+                wave_kv_min_i32 = (
+                    fx.Int32(q_start + wave_q_offset) // fx.Int32(GROUP_SIZE)
+                    if const_expr(PACK_GQA)
+                    else fx.Int32(q_start + wave_q_offset)
+                ) + causal_offset_i32 - window_left
+            else:
+                kv_tile_min = fx.Int64(0)
+                col_min_i32 = fx.Int32(0)
+
+            if const_expr(HAS_WINDOW_RIGHT):
+                win_right_i64 = fx.Int64(window_right)
+                raw_kv_max = (
+                    (q_tile_tok_end_excl - fx.Int64(1))
+                    + causal_offset_i64
+                    + win_right_i64
+                    + fx.Int64(1)
+                )
+                pos_kv_max = (raw_kv_max > fx.Int64(0)).select(raw_kv_max, fx.Int64(0))
+                kv_tile_max = (pos_kv_max < seq_len_kv_i64).select(
+                    pos_kv_max, seq_len_kv_i64
+                )
+                col_max_i32 = q_diag_i32 + window_right
+                tile_min_col_max_i32 = (
+                    fx.Int32(q_tile_tok_start) + causal_offset_i32 + window_right
+                )
+                wave_kv_limit_i32 = (
+                    fx.Int32(wave_tok_end_excl - fx.Int64(1))
+                    + causal_offset_i32
+                    + window_right
+                    + fx.Int32(1)
+                )
+            else:
+                kv_tile_max = seq_len_kv_i64
+                col_max_i32 = seq_len_kv_i32 - fx.Int32(1)
+
+            kv_tile_min_clamped = (kv_tile_min < kv_tile_max).select(
+                kv_tile_min, kv_tile_max
             )
 
-            kv_start_i32 = fx.Int32(kv_block_start)
-            if const_expr(HAS_WINDOW_RIGHT and HAS_WINDOW_LEFT):
-                wave_needs_kv_tile = (kv_start_i32 < wave_kv_limit_i32) & (
-                    (kv_start_i32 + fx.Int32(BLOCK_N)) > wave_kv_min_i32
-                )
-            elif const_expr(HAS_WINDOW_RIGHT):
-                wave_needs_kv_tile = kv_start_i32 < wave_kv_limit_i32
-            elif const_expr(HAS_WINDOW_LEFT):
-                wave_needs_kv_tile = (
-                    kv_start_i32 + fx.Int32(BLOCK_N)
-                ) > wave_kv_min_i32
-            else:
-                wave_needs_kv_tile = True
+            # SeqlenInfoQK exposed to score_mod / mask_mod.
+            seqlen_info = SeqlenInfoQK(
+                seqlen_q=seq_len_q_i32,
+                seqlen_k=seq_len_kv_i32,
+                offset_q=fx.Int32(q_seq_start),
+                offset_k=fx.Int32(k_seq_start),
+            )
+            max_q_idx_clamp = (seq_len_q_i32 > fx.Int32(0)).select(
+                seq_len_q_i32 - fx.Int32(1), fx.Int32(0)
+            )
+            max_k_idx_clamp = (seq_len_kv_i32 > fx.Int32(0)).select(
+                seq_len_kv_i32 - fx.Int32(1), fx.Int32(0)
+            )
+            q_mod_idx_clamped = (q_row_i32 < max_q_idx_clamp).select(
+                q_row_i32, max_q_idx_clamp
+            )
 
-            # ---- GEMM1 + Softmax + P-pack (skipped completely by idle causal/window waves) ----
+            k_lds_lane_base = (
+                fx.Int32(LDS_K_BASE)
+                + lane16_i32 * fx.Int32(K_STRIDE)
+                + klane_i32 * fx.Int32(WMMA_LANE_K)
+            )
+
             def _load_k_step(ks_val):
-                k_col = fx.Int32(ks_val * K_STEP_QK) + klane_i32 * fx.Int32(WMMA_LANE_K)
                 packs = []
                 for st_idx in range_constexpr(N_SUB_TILES):
                     st_base_row = st_idx * K_SUB_N
-                    k_row_a = lane16_i32 + fx.Int32(st_base_row)
-                    k_row_b = lane16_i32 + fx.Int32(st_base_row + 16)
-                    packs.append(Vec(lds_load(k_row_a * fx.Int32(K_STRIDE) + k_col, 8)))
-                    packs.append(Vec(lds_load(k_row_b * fx.Int32(K_STRIDE) + k_col, 8)))
+                    off_a = st_base_row * K_STRIDE + ks_val * K_STEP_QK
+                    off_b = (st_base_row + 16) * K_STRIDE + ks_val * K_STEP_QK
+                    packs.append(Vec(lds_load(k_lds_lane_base + fx.Int32(off_a), 8)))
+                    packs.append(Vec(lds_load(k_lds_lane_base + fx.Int32(off_b), 8)))
                 return packs
 
-            p_packs_flat = [c_zero_v8half for _ in range(NUM_S_ACCS)]
-
-            if wave_needs_kv_tile:
-                s_accs = [c_zero_v8f32 for _ in range(NUM_S_ACCS)]
-                cur_k_packs = _load_k_step(0)
-                for ks in range_constexpr(K_STEPS_QK):
-                    has_next_k = const_expr(ks + 1 < K_STEPS_QK)
-                    if const_expr(has_next_k):
-                        next_k_packs = _load_k_step(ks + 1)
-                    for st_idx in range_constexpr(N_SUB_TILES):
-                        acc_idx_a = st_idx * 2
-                        acc_idx_b = st_idx * 2 + 1
-                        s_accs[acc_idx_a] = wmma_acc(
-                            cur_k_packs[acc_idx_a], q_b_packs[ks], s_accs[acc_idx_a]
-                        )
-                        s_accs[acc_idx_b] = wmma_acc(
-                            cur_k_packs[acc_idx_b], q_b_packs[ks], s_accs[acc_idx_b]
-                        )
-                    rocdl.sched_barrier(0)
-                    if const_expr(has_next_k):
-                        cur_k_packs = next_k_packs
-
-                # Flatten S fragments in logical column order.
-                s_raw = []
-                for acc in range_constexpr(NUM_S_ACCS):
-                    for r in range_constexpr(8):
-                        s_raw.append(fx.Vector(s_accs[acc])[r])
-
-                # ---- Optional logit softcap: softcap * tanh(s * scale / softcap) ----
-                if const_expr(HAS_SOFTCAP):
-                    s_capped = []
-                    for idx in range_constexpr(NUM_S_VALS):
-                        x_scaled = s_raw[idx] * pre_tanh_scale
-                        # Overflow-safe tanh: t = exp2(-|2*log2e*x|), |tanh| = (1-t)/(1+t)
-                        abs_x = fx.absf(x_scaled)
-                        t = fx.exp2(c_zero_f - abs_x, fastmath="fast")
-                        abs_th = (c_one_f - t) / (c_one_f + t)
-                        th = (x_scaled >= c_zero_f).select(abs_th, c_zero_f - abs_th)
-                        s_capped.append(th * softcap_val)
-                    s_raw = s_capped
-
-                # ---- Masking (skipped completely on interior tiles) ----
-                kv_end_i32 = kv_start_i32 + fx.Int32(BLOCK_N)
-                needs_tail = kv_end_i32 > seq_len_kv
-                if const_expr(HAS_WINDOW_RIGHT and HAS_WINDOW_LEFT):
-                    tile_needs_mask = (
-                        needs_tail
-                        | (kv_end_i32 - fx.Int32(1) > tile_min_col_max_i32)
-                        | (kv_start_i32 < tile_max_col_min_i32)
-                    )
-                elif const_expr(HAS_WINDOW_RIGHT):
-                    tile_needs_mask = needs_tail | (
-                        kv_end_i32 - fx.Int32(1) > tile_min_col_max_i32
-                    )
-                elif const_expr(HAS_WINDOW_LEFT):
-                    tile_needs_mask = needs_tail | (kv_start_i32 < tile_max_col_min_i32)
+            def _process_kv_tile(
+                kv_block_start,
+                m_running,
+                l_running,
+                o_accs,
+                k_vecs_cur,
+                *,
+                apply_mask_mod_tile: bool,
+                do_prefetch_k_next: bool,
+            ):
+                # Stage K tile in LDS and synchronize.
+                if const_expr(Q_IN_LDS):
+                    coop_load_and_store_k_lds_streaming(kv_block_start)
                 else:
-                    tile_needs_mask = needs_tail
+                    coop_store_k_lds(k_vecs_cur)
+                gpu.barrier()
 
-                if tile_needs_mask:
-                    klane_off_i32 = klane_i32 * fx.Int32(8)
-                    s_masked = []
+                # Launch V global load asynchronously — overlaps with GEMM1 + Softmax
+                # (for Q_IN_LDS / D=256, defer & stream V load past GEMM1+Softmax -> 0 VGPR spills).
+                if const_expr(not Q_IN_LDS):
+                    v_vecs_cur = coop_load_v_global(kv_block_start)
+
+                kv_start_i32 = fx.Int32(kv_block_start)
+                wave_has_q = (q_start + wave_q_offset) < active_q_rows
+                if const_expr(HAS_WINDOW_RIGHT and HAS_WINDOW_LEFT and not HAS_BLOCK_SPARSE):
+                    wave_needs_kv_tile = (
+                        wave_has_q
+                        & (kv_start_i32 < wave_kv_limit_i32)
+                        & ((kv_start_i32 + fx.Int32(BLOCK_N)) > wave_kv_min_i32)
+                    )
+                elif const_expr(HAS_WINDOW_RIGHT and not HAS_BLOCK_SPARSE):
+                    wave_needs_kv_tile = wave_has_q & (kv_start_i32 < wave_kv_limit_i32)
+                elif const_expr(HAS_WINDOW_LEFT and not HAS_BLOCK_SPARSE):
+                    wave_needs_kv_tile = wave_has_q & (
+                        (kv_start_i32 + fx.Int32(BLOCK_N)) > wave_kv_min_i32
+                    )
+                else:
+                    wave_needs_kv_tile = wave_has_q
+
+                p_packs_flat = [c_zero_v8half for _ in range(NUM_S_ACCS)]
+
+                if wave_needs_kv_tile:
+                    s_accs = [c_zero_v8f32 for _ in range(NUM_S_ACCS)]
+                    cur_k_packs = _load_k_step(0)
+                    for ks in range_constexpr(K_STEPS_QK):
+                        has_next_k = const_expr(ks + 1 < K_STEPS_QK)
+                        if const_expr(has_next_k):
+                            next_k_packs = _load_k_step(ks + 1)
+                        q_ks_pack = _get_q_step(ks)
+                        for st_idx in range_constexpr(N_SUB_TILES):
+                            acc_idx_a = st_idx * 2
+                            acc_idx_b = st_idx * 2 + 1
+                            s_accs[acc_idx_a] = wmma_acc(
+                                cur_k_packs[acc_idx_a], q_ks_pack, s_accs[acc_idx_a]
+                            )
+                            s_accs[acc_idx_b] = wmma_acc(
+                                cur_k_packs[acc_idx_b], q_ks_pack, s_accs[acc_idx_b]
+                            )
+                        rocdl.sched_barrier(0)
+                        if const_expr(has_next_k):
+                            cur_k_packs = next_k_packs
+
+                    s_raw = []
                     for acc in range_constexpr(NUM_S_ACCS):
                         for r in range_constexpr(8):
-                            idx = acc * 8 + r
-                            col_i32 = (
-                                kv_start_i32
-                                + fx.Int32(acc * 16 + r)
-                                + klane_off_i32
-                            )
-                            oob = col_i32 >= seq_len_kv
-                            if const_expr(HAS_WINDOW_RIGHT):
-                                oob = oob | (col_i32 > col_max_i32)
-                            if const_expr(HAS_WINDOW_LEFT):
-                                oob = oob | (col_i32 < col_min_i32)
-                            s_masked.append(oob.select(c_neg_large, s_raw[idx]))
-                    s_raw = s_masked
+                            s_raw.append(fx.Vector(s_accs[acc])[r])
 
-                # ---- Online Softmax with FA4 conditional O-rescaling ----
-                local_max = s_raw[0]
-                for r in range_constexpr(NUM_S_VALS - 1):
-                    local_max = _fmax(local_max, s_raw[r + 1])
-                peer_max = reduction_peer(local_max)
-                row_max = _fmax(local_max, peer_max)
-                m_candidate = _fmax(m_running, row_max)
-
-                m_cand_is_empty = m_candidate < c_empty_thresh
-                m_run_is_empty = m_running < c_empty_thresh
-                m_cand_safe = m_cand_is_empty.select(c_zero_f, m_candidate)
-
-                diff_m_scaled = (m_running - m_cand_safe) * eff_scale_log2
-
-                if const_expr(RESCALE_THRESHOLD > 0.0):
-                    # FA4 lazy rescaling: if old max was valid and shifted by less
-                    # than RESCALE_THRESHOLD log2 units, keep m_running and skip both
-                    # corr exp2 and all O-accumulator multiplies!
-                    skip_rescale = (~m_run_is_empty) & (
-                        diff_m_scaled >= fx.Float32(-RESCALE_THRESHOLD)
+                    klane_off_i32 = klane_i32 * fx.Int32(8)
+                    q_idx_arg = (
+                        q_mod_idx_clamped
+                        if const_expr(NUM_AUX_TENSORS > 0)
+                        else q_row_i32
                     )
-                    m_new = skip_rescale.select(m_running, m_candidate)
-                    m_new_safe = (m_new < c_empty_thresh).select(c_zero_f, m_new)
-                    lane_needs_rescale = (~skip_rescale) & (~m_run_is_empty)
-                    any_rescale_mask = fx.Int32(
-                        rocdl.ballot(T.i32, extract_to_ir_values(lane_needs_rescale)[0])
-                    )
-                    wave_needs_rescale = any_rescale_mask != fx.Int32(0)
-                    corr = m_run_is_empty.select(c_zero_f, c_one_f)
-                else:
-                    m_new = m_candidate
-                    m_new_safe = m_cand_safe
-                    corr = m_run_is_empty.select(
-                        c_zero_f, fx.exp2(diff_m_scaled, fastmath="fast")
-                    )
-                    wave_needs_rescale = True
 
-                neg_scaled_max = c_zero_f - (eff_scale_log2 * m_new_safe)
+                    # ---- Optional user score_mod (receives pre-scaled FP32 score) ----
+                    if const_expr(HAS_SCORE_MOD):
+                        s_mod = []
+                        for acc in range_constexpr(NUM_S_ACCS):
+                            for r in range_constexpr(8):
+                                idx = acc * 8 + r
+                                col_i32 = (
+                                    kv_start_i32
+                                    + fx.Int32(acc * 16 + r)
+                                    + klane_off_i32
+                                )
+                                kv_idx_arg = (
+                                    (col_i32 < max_k_idx_clamp).select(
+                                        col_i32, max_k_idx_clamp
+                                    )
+                                    if const_expr(NUM_AUX_TENSORS > 0)
+                                    else col_i32
+                                )
+                                s_pre = s_raw[idx] * sm_scale
+                                s_out = fx.Float32(
+                                    invoke_score_mod(
+                                        score_mod,
+                                        s_pre,
+                                        batch_idx_i32,
+                                        q_head_i32,
+                                        q_idx_arg,
+                                        kv_idx_arg,
+                                        seqlen_info,
+                                        aux_views,
+                                        aux_scalar_vals,
+                                    )
+                                )
+                                # Normalize any -inf returned by user score_mod to c_neg_large.
+                                s_out = (s_out < c_empty_thresh).select(c_neg_large, s_out)
+                                s_mod.append(s_out)
+                        s_raw = s_mod
 
-                p_vals = []
-                local_sum = c_zero_f
-                for r in range_constexpr(NUM_S_VALS):
-                    diff = fx.math.fma(s_raw[r], eff_scale_log2, neg_scaled_max)
-                    if const_expr(EX2_EMU_FREQ > 0 and (r % EX2_EMU_FREQ == 0)):
-                        p = _exp2_poly(diff)
-                    else:
-                        p = fx.exp2(diff, fastmath="fast")
-                    p_vals.append(p)
-                    local_sum = local_sum + p
+                    # ---- Optional logit softcap: softcap * tanh(s * scale / softcap) ----
+                    if const_expr(HAS_SOFTCAP):
+                        s_capped = []
+                        for idx in range_constexpr(NUM_S_VALS):
+                            x_scaled = s_raw[idx] * pre_tanh_scale
+                            abs_x = fx.absf(x_scaled)
+                            t = fx.exp2(c_zero_f - abs_x, fastmath="fast")
+                            abs_th = (c_one_f - t) / (c_one_f + t)
+                            th = (x_scaled >= c_zero_f).select(abs_th, c_zero_f - abs_th)
+                            s_capped.append(th * softcap_val)
+                        s_raw = s_capped
 
-                peer_sum = reduction_peer(local_sum)
-                tile_sum = local_sum + peer_sum
-
-                if const_expr(RESCALE_THRESHOLD > 0.0):
-                    if wave_needs_rescale:
-                        corr_raw = fx.exp2(diff_m_scaled, fastmath="fast")
-                        corr = skip_rescale.select(
-                            c_one_f, m_run_is_empty.select(c_zero_f, corr_raw)
+                    # ---- Masking (skipped completely on interior tiles unless mask_mod active) ----
+                    kv_end_i32 = kv_start_i32 + fx.Int32(BLOCK_N)
+                    needs_tail = kv_end_i32 > seq_len_kv_i32
+                    if const_expr(HAS_MASK_MOD and apply_mask_mod_tile):
+                        tile_needs_mask = True
+                    elif const_expr(HAS_WINDOW_RIGHT and HAS_WINDOW_LEFT):
+                        tile_needs_mask = (
+                            needs_tail
+                            | (kv_end_i32 - fx.Int32(1) > tile_min_col_max_i32)
+                            | (kv_start_i32 < tile_max_col_min_i32)
                         )
+                    elif const_expr(HAS_WINDOW_RIGHT):
+                        tile_needs_mask = needs_tail | (
+                            kv_end_i32 - fx.Int32(1) > tile_min_col_max_i32
+                        )
+                    elif const_expr(HAS_WINDOW_LEFT):
+                        tile_needs_mask = needs_tail | (
+                            kv_start_i32 < tile_max_col_min_i32
+                        )
+                    else:
+                        tile_needs_mask = needs_tail
+
+                    if tile_needs_mask:
+                        s_masked = []
+                        for acc in range_constexpr(NUM_S_ACCS):
+                            for r in range_constexpr(8):
+                                idx = acc * 8 + r
+                                col_i32 = (
+                                    kv_start_i32
+                                    + fx.Int32(acc * 16 + r)
+                                    + klane_off_i32
+                                )
+                                oob = col_i32 >= seq_len_kv_i32
+                                if const_expr(HAS_WINDOW_RIGHT):
+                                    oob = oob | (col_i32 > col_max_i32)
+                                if const_expr(HAS_WINDOW_LEFT):
+                                    oob = oob | (col_i32 < col_min_i32)
+                                if const_expr(HAS_MASK_MOD and apply_mask_mod_tile):
+                                    kv_idx_arg = (
+                                        (col_i32 < max_k_idx_clamp).select(
+                                            col_i32, max_k_idx_clamp
+                                        )
+                                        if const_expr(NUM_AUX_TENSORS > 0)
+                                        else col_i32
+                                    )
+                                    keep = fx.Boolean(
+                                        invoke_mask_mod(
+                                            mask_mod,
+                                            batch_idx_i32,
+                                            q_head_i32,
+                                            q_idx_arg,
+                                            kv_idx_arg,
+                                            seqlen_info,
+                                            aux_views,
+                                            aux_scalar_vals,
+                                        )
+                                    )
+                                    oob = oob | (~keep)
+                                s_masked.append(oob.select(c_neg_large, s_raw[idx]))
+                        s_raw = s_masked
+
+                    # ---- Online Softmax with FA4 conditional O-rescaling ----
+                    local_max = s_raw[0]
+                    for r in range_constexpr(NUM_S_VALS - 1):
+                        local_max = _fmax(local_max, s_raw[r + 1])
+                    peer_max = reduction_peer(local_max)
+                    row_max = _fmax(local_max, peer_max)
+                    m_candidate = _fmax(m_running, row_max)
+
+                    m_cand_is_empty = m_candidate < c_empty_thresh
+                    m_run_is_empty = m_running < c_empty_thresh
+                    m_cand_safe = m_cand_is_empty.select(c_zero_f, m_candidate)
+
+                    diff_m_scaled = (m_running - m_cand_safe) * eff_scale_log2
+
+                    if const_expr(RESCALE_THRESHOLD > 0.0):
+                        skip_rescale = (~m_run_is_empty) & (
+                            diff_m_scaled >= fx.Float32(-RESCALE_THRESHOLD)
+                        )
+                        m_new = skip_rescale.select(m_running, m_candidate)
+                        m_new_safe = (m_new < c_empty_thresh).select(c_zero_f, m_new)
+                        lane_needs_rescale = (~skip_rescale) & (~m_run_is_empty)
+                        any_rescale_mask = fx.Int32(
+                            rocdl.ballot(
+                                T.i32, extract_to_ir_values(lane_needs_rescale)[0]
+                            )
+                        )
+                        wave_needs_rescale = any_rescale_mask != fx.Int32(0)
+                        corr = m_run_is_empty.select(c_zero_f, c_one_f)
+                    else:
+                        m_new = m_candidate
+                        m_new_safe = m_cand_safe
+                        corr = m_run_is_empty.select(
+                            c_zero_f, fx.exp2(diff_m_scaled, fastmath="fast")
+                        )
+                        wave_needs_rescale = True
+
+                    neg_scaled_max = c_zero_f - (eff_scale_log2 * m_new_safe)
+
+                    # Compute exp2 and pack each 8-element slice immediately into half/bf16
+                    # so only 8 FP32 probabilities are live at once (saves 24 VGPRs -> 0 spills at D=256!).
+                    p_packs_tmp = []
+                    local_sum = c_zero_f
+                    for st_idx in range_constexpr(N_SUB_TILES):
+                        for pks in range_constexpr(PV_K_STEPS):
+                            acc_idx = st_idx * 2 + pks
+                            p_base = acc_idx * 8
+                            p_slice = []
+                            for j in range_constexpr(8):
+                                r = p_base + j
+                                diff = fx.math.fma(s_raw[r], eff_scale_log2, neg_scaled_max)
+                                if const_expr(EX2_EMU_FREQ > 0 and (r % EX2_EMU_FREQ == 0)):
+                                    p = _exp2_poly(diff)
+                                else:
+                                    p = fx.exp2(diff, fastmath="fast")
+                                p_slice.append(p)
+                                local_sum = local_sum + p
+                            p_packs_tmp.append(_pack_half_v8(p_slice))
+                    p_packs_flat = p_packs_tmp
+
+                    peer_sum = reduction_peer(local_sum)
+                    tile_sum = local_sum + peer_sum
+
+                    if const_expr(RESCALE_THRESHOLD > 0.0):
+                        if wave_needs_rescale:
+                            corr_raw = fx.exp2(diff_m_scaled, fastmath="fast")
+                            corr = skip_rescale.select(
+                                c_one_f, m_run_is_empty.select(c_zero_f, corr_raw)
+                            )
+                            corr_vec = Vec.from_elements([corr], fx.Float32).broadcast_to(8)
+                            o_tmp_r = [
+                                o_accs[dc] * corr_vec for dc in range_constexpr(D_CHUNKS)
+                            ]
+                            o_accs = o_tmp_r
+                    else:
                         corr_vec = Vec.from_elements([corr], fx.Float32).broadcast_to(8)
                         o_tmp_r = [
                             o_accs[dc] * corr_vec for dc in range_constexpr(D_CHUNKS)
                         ]
                         o_accs = o_tmp_r
+
+                    m_running = m_new
+                    l_running = corr * l_running + tile_sum
+
+                # If K and V share one LDS arena, ensure all waves finished GEMM1 K reads.
+                if const_expr(SHARE_KV_LDS):
+                    gpu.barrier()
+
+                # ---- Store V transposed in LDS & synchronize ----
+                if const_expr(Q_IN_LDS):
+                    coop_load_and_store_v_lds_streaming(kv_block_start)
                 else:
-                    corr_vec = Vec.from_elements([corr], fx.Float32).broadcast_to(8)
-                    o_tmp_r = [
-                        o_accs[dc] * corr_vec for dc in range_constexpr(D_CHUNKS)
-                    ]
-                    o_accs = o_tmp_r
+                    coop_store_v_lds_transposed(v_vecs_cur)
+                gpu.barrier()
 
-                m_running = m_new
-                l_running = corr * l_running + tile_sum
+                # ---- Prefetch next K tile asynchronously (overlaps with GEMM2!) ----
+                k_vecs_next = None
+                if const_expr(do_prefetch_k_next):
+                    next_kv_start = fx.Int64(kv_block_start) + fx.Int64(BLOCK_N)
+                    k_vecs_next = coop_load_k_global(next_kv_start)
 
-                # ---- Pack P fragments immediately to halve live P VGPRs across barrier ----
-                p_packs_tmp = []
-                for st_idx in range_constexpr(N_SUB_TILES):
+                # ---- GEMM2: O += V_T @ P (loop order (pks, st_idx, dc) -> ZERO RAW hazards!) ----
+                if wave_needs_kv_tile:
+                    o_tmp = list(o_accs)
+                    cur_v_pack = _load_v_transposed(0, 0, 0)
                     for pks in range_constexpr(PV_K_STEPS):
-                        acc_idx = st_idx * 2 + pks
-                        p_base = acc_idx * 8
-                        p_slice = [p_vals[p_base + j] for j in range(8)]
-                        p_packs_tmp.append(_pack_half_v8(p_slice))
-                p_packs_flat = p_packs_tmp
+                        for st_idx in range_constexpr(N_SUB_TILES):
+                            p_cur = p_packs_flat[st_idx * PV_K_STEPS + pks]
+                            for dc in range_constexpr(D_CHUNKS):
+                                next_dc = dc + 1
+                                next_st = st_idx
+                                next_pks = pks
+                                if const_expr(next_dc >= D_CHUNKS):
+                                    next_dc = 0
+                                    next_st = st_idx + 1
+                                if const_expr(next_st >= N_SUB_TILES):
+                                    next_st = 0
+                                    next_pks = pks + 1
+                                has_next = const_expr(next_pks < PV_K_STEPS)
 
-            # ---- Store V transposed in LDS & synchronize ----
-            coop_store_v_lds_transposed(v_vecs_cur)
-            gpu.barrier()
+                                if const_expr(has_next):
+                                    next_v_pack = _load_v_transposed(
+                                        next_st * K_SUB_N, next_pks, next_dc
+                                    )
 
-            # ---- Prefetch next K tile asynchronously (overlaps with GEMM2!) ----
-            if const_expr(PREFETCH_K):
-                next_kv_start = fx.Int64(kv_block_start) + fx.Int64(BLOCK_N)
-                k_vecs_next = coop_load_kv_global(
-                    k_buf_ptr, stride_ks, k_max_elems, next_kv_start
+                                o_tmp[dc] = wmma_acc(cur_v_pack, p_cur, o_tmp[dc])
+
+                                rocdl.sched_barrier(0)
+                                if const_expr(has_next):
+                                    cur_v_pack = next_v_pack
+                    o_accs = o_tmp
+
+                if const_expr(SHARE_KV_LDS):
+                    gpu.barrier()
+
+                return m_running, l_running, o_accs, k_vecs_next
+
+            # ---- Main KV Loop (Block-Sparse OR Dense/Window/Split-KV) ----
+            if const_expr(HAS_BLOCK_SPARSE):
+                sp_mc_ptr = as_global_ptr(SP_MASK_CNT, fx.Int32)
+                sp_mi_ptr = as_global_ptr(SP_MASK_IDX, fx.Int32)
+                sp_h = kv_head_idx if const_expr(SPARSE_USES_KV_HEAD or PACK_GQA) else q_head_block
+                sp_m = (
+                    q_tile_tok_start // fx.Int64(SPARSE_BM)
+                    if const_expr(PACK_GQA)
+                    else q_tile_idx // fx.Int64(Q_SUB_BLOCKS)
                 )
 
-            # ---- GEMM2: O += V_T @ P (vectorized ds_load_b128 + sched-bounded pipeline) ----
-            if wave_needs_kv_tile:
-                o_tmp = list(o_accs)
-                cur_v_packs = [
-                    _load_v_transposed(st_idx * K_SUB_N, 0, 0)
-                    for st_idx in range_constexpr(N_SUB_TILES)
+                sp_state = [c_neg_large, c_zero_f] + [
+                    c_zero_v8f32 for _ in range_constexpr(D_CHUNKS)
                 ]
-                for pks in range_constexpr(PV_K_STEPS):
-                    for dc in range_constexpr(D_CHUNKS):
-                        next_dc = dc + 1
-                        next_pks = pks
-                        if const_expr(next_dc >= D_CHUNKS):
-                            next_dc = 0
-                            next_pks = pks + 1
-                        has_next = const_expr(next_pks < PV_K_STEPS)
 
-                        next_v_packs = []
-                        if const_expr(has_next):
-                            for st_idx in range_constexpr(N_SUB_TILES):
-                                next_v_packs.append(
-                                    _load_v_transposed(
-                                        st_idx * K_SUB_N, next_pks, next_dc
-                                    )
+                if const_expr(HAS_FULL_BLOCKS):
+                    sp_fc_ptr = as_global_ptr(SP_FULL_CNT, fx.Int32)
+                    sp_fi_ptr = as_global_ptr(SP_FULL_IDX, fx.Int32)
+                    full_cnt_total = fx.Int64(
+                        fx.ptr_load(
+                            sp_fc_ptr
+                            + (batch_idx * sp_fc_sb + sp_h * sp_fc_sh + sp_m * sp_fc_sm)
+                        )
+                    )
+                    if const_expr(SPLIT_KV):
+                        ns_i64 = fx.Int64(num_splits)
+                        f_per = (full_cnt_total + ns_i64 - fx.Int64(1)) // ns_i64
+                        f_start = split_idx * f_per
+                        f_start = (f_start < full_cnt_total).select(f_start, full_cnt_total)
+                        f_end = f_start + f_per
+                        f_end = (f_end < full_cnt_total).select(f_end, full_cnt_total)
+                    else:
+                        f_start = fx.Int64(0)
+                        f_end = full_cnt_total
+
+                    fi_row_base = batch_idx * sp_fi_sb + sp_h * sp_fi_sh + sp_m * sp_fi_sm
+                    for bi, st in range(f_start, f_end, fx.Int64(1), init=sp_state):
+                        m_r = st[0]
+                        l_r = st[1]
+                        o_a = [st[2 + dc] for dc in range_constexpr(D_CHUNKS)]
+                        kv_blk = fx.Int64(fx.ptr_load(sp_fi_ptr + (fi_row_base + fx.Int64(bi))))
+                        for sub in range_constexpr(KV_SUB_BLOCKS):
+                            kv_bs = kv_blk * fx.Int64(SPARSE_BN) + fx.Int64(sub * BLOCK_N)
+                            k_vecs_c = None if const_expr(Q_IN_LDS) else coop_load_k_global(kv_bs)
+                            m_r, l_r, o_a, _ = _process_kv_tile(
+                                kv_bs,
+                                m_r,
+                                l_r,
+                                o_a,
+                                k_vecs_c,
+                                apply_mask_mod_tile=False,
+                                do_prefetch_k_next=False,
+                            )
+                        sp_state = yield [m_r, l_r] + o_a
+
+                mask_cnt_total = fx.Int64(
+                    fx.ptr_load(
+                        sp_mc_ptr
+                        + (batch_idx * sp_mc_sb + sp_h * sp_mc_sh + sp_m * sp_mc_sm)
+                    )
+                )
+                if const_expr(SPLIT_KV):
+                    ns_i64 = fx.Int64(num_splits)
+                    m_per = (mask_cnt_total + ns_i64 - fx.Int64(1)) // ns_i64
+                    m_start = split_idx * m_per
+                    m_start = (m_start < mask_cnt_total).select(m_start, mask_cnt_total)
+                    m_end = m_start + m_per
+                    m_end = (m_end < mask_cnt_total).select(m_end, mask_cnt_total)
+                else:
+                    m_start = fx.Int64(0)
+                    m_end = mask_cnt_total
+
+                mi_row_base = batch_idx * sp_mi_sb + sp_h * sp_mi_sh + sp_m * sp_mi_sm
+                for bi, st in range(m_start, m_end, fx.Int64(1), init=sp_state):
+                    m_r = st[0]
+                    l_r = st[1]
+                    o_a = [st[2 + dc] for dc in range_constexpr(D_CHUNKS)]
+                    kv_blk = fx.Int64(fx.ptr_load(sp_mi_ptr + (mi_row_base + fx.Int64(bi))))
+                    for sub in range_constexpr(KV_SUB_BLOCKS):
+                        kv_bs = kv_blk * fx.Int64(SPARSE_BN) + fx.Int64(sub * BLOCK_N)
+                        k_vecs_c = None if const_expr(Q_IN_LDS) else coop_load_k_global(kv_bs)
+                        m_r, l_r, o_a, _ = _process_kv_tile(
+                            kv_bs,
+                            m_r,
+                            l_r,
+                            o_a,
+                            k_vecs_c,
+                            apply_mask_mod_tile=True,
+                            do_prefetch_k_next=False,
+                        )
+                    loop_results = yield [m_r, l_r] + o_a
+            else:
+                if const_expr(SPLIT_KV):
+                    total_kv_tiles = (
+                        kv_tile_max - kv_tile_min_clamped + fx.Int64(BLOCK_N - 1)
+                    ) // fx.Int64(BLOCK_N)
+                    ns_i64 = fx.Int64(num_splits)
+                    tiles_per_split = (total_kv_tiles + ns_i64 - fx.Int64(1)) // ns_i64
+                    s_tile_start = split_idx * tiles_per_split
+                    s_tile_start_c = (s_tile_start < total_kv_tiles).select(
+                        s_tile_start, total_kv_tiles
+                    )
+                    s_tile_end_raw = s_tile_start + tiles_per_split
+                    s_tile_end = (s_tile_end_raw < total_kv_tiles).select(
+                        s_tile_end_raw, total_kv_tiles
+                    )
+                    loop_kv_start = kv_tile_min_clamped + s_tile_start_c * fx.Int64(BLOCK_N)
+                    loop_kv_end_raw = kv_tile_min_clamped + s_tile_end * fx.Int64(BLOCK_N)
+                    loop_kv_end = (loop_kv_end_raw < kv_tile_max).select(
+                        loop_kv_end_raw, kv_tile_max
+                    )
+                    loop_kv_start = (loop_kv_start < loop_kv_end).select(
+                        loop_kv_start, loop_kv_end
+                    )
+                else:
+                    loop_kv_start = kv_tile_min_clamped
+                    loop_kv_end = kv_tile_max
+
+                if const_expr(PREFETCH_K):
+                    k_vecs_init = coop_load_k_global(loop_kv_start)
+
+                init_args = [c_neg_large, c_zero_f]
+                for _ in range_constexpr(D_CHUNKS):
+                    init_args.append(c_zero_v8f32)
+                if const_expr(PREFETCH_K):
+                    for bi in range_constexpr(NUM_BATCHES_K):
+                        init_args.append(k_vecs_init[bi])
+
+                for kv_block_start, inner_iter_args in range(
+                    loop_kv_start, loop_kv_end, fx.Int64(BLOCK_N), init=init_args
+                ):
+                    m_running = inner_iter_args[0]
+                    l_running = inner_iter_args[1]
+                    o_accs = [inner_iter_args[2 + i] for i in range_constexpr(D_CHUNKS)]
+
+                    if const_expr(PREFETCH_K):
+                        k_vecs_cur = [
+                            inner_iter_args[2 + D_CHUNKS + bi]
+                            for bi in range_constexpr(NUM_BATCHES_K)
+                        ]
+                    elif const_expr(Q_IN_LDS):
+                        k_vecs_cur = None
+                    else:
+                        k_vecs_cur = coop_load_k_global(kv_block_start)
+
+                    m_running, l_running, o_accs, k_vecs_next = _process_kv_tile(
+                        kv_block_start,
+                        m_running,
+                        l_running,
+                        o_accs,
+                        k_vecs_cur,
+                        apply_mask_mod_tile=True,
+                        do_prefetch_k_next=PREFETCH_K,
+                    )
+
+                    yield_args = [m_running, l_running] + o_accs
+                    if const_expr(PREFETCH_K):
+                        for bi in range_constexpr(NUM_BATCHES_K):
+                            yield_args.append(k_vecs_next[bi])
+                    loop_results = yield yield_args
+
+            # ---- Epilogue: optional learnable_sink, normalize O, optional LSE ----
+            m_final = loop_results[0]
+            l_final = loop_results[1]
+            o_finals = [loop_results[2 + dc] for dc in range_constexpr(D_CHUNKS)]
+
+            m_final_is_empty = m_final < c_empty_thresh
+            m_final_log2 = m_final_is_empty.select(c_neg_large, m_final * eff_scale_log2)
+            o_extra_scale = c_one_f
+
+            if const_expr(HAS_SINK):
+                sink_val = fx.ptr_load(sink_ptr + fx.Int32(q_head_safe))
+                sink_log2 = sink_val * c_log2e
+                sink_gt = m_final_is_empty | (sink_log2 > m_final_log2)
+                if const_expr(SPLIT_KV):
+                    # In Split-KV, fold learnable_sink ONLY into split 0 so combine
+                    # receives the exact sink weight once!
+                    sink_valid = (sink_log2 > c_empty_thresh) & (split_idx == fx.Int64(0))
+                else:
+                    sink_valid = sink_log2 > c_empty_thresh
+                sink_corr = m_final_is_empty.select(
+                    c_zero_f, fx.exp2(m_final_log2 - sink_log2, fastmath="fast")
+                )
+                l_when_gt = sink_valid.select(l_final * sink_corr + c_one_f, l_final)
+                l_when_le = sink_valid.select(
+                    l_final + fx.exp2(sink_log2 - m_final_log2, fastmath="fast"),
+                    l_final,
+                )
+                l_final = sink_gt.select(l_when_gt, l_when_le)
+                o_extra_scale = sink_gt.select(
+                    sink_valid.select(sink_corr, c_one_f), c_one_f
+                )
+                m_final_log2 = sink_gt.select(
+                    sink_valid.select(sink_log2, m_final_log2), m_final_log2
+                )
+
+            if const_expr(HAS_SINK):
+                row_is_empty = l_final <= c_zero_f
+            else:
+                row_is_empty = m_final_is_empty | (l_final <= c_zero_f)
+            safe_l = row_is_empty.select(c_one_f, l_final)
+            inv_l = row_is_empty.select(c_zero_f, o_extra_scale / safe_l)
+            inv_l_vec = Vec.from_elements([inv_l], fx.Float32).broadcast_to(8)
+
+            o_split_off = split_idx * stride_o_split if const_expr(SPLIT_KV) else fx.Int64(0)
+            if const_expr(HAS_CU_Q):
+                o_row_base_off = (
+                    o_split_off
+                    + (q_seq_start + q_row_safe) * stride_os
+                    + q_head_safe * stride_oh
+                )
+            else:
+                o_row_base_off = (
+                    o_split_off
+                    + batch_idx * stride_ob
+                    + q_row_safe * stride_os
+                    + q_head_safe * stride_oh
+                )
+
+            if q_in_bounds:
+                for dc in range_constexpr(D_CHUNKS):
+                    o_norm_vec = o_finals[dc] * inv_l_vec
+                    d_col = fx.Int64(dc * D_CHUNK) + klane * fx.Int64(8)
+                    if const_expr(CHECK_HDIM_V_OOB and (dc + 1) * D_CHUNK > HEAD_DIM_V):
+                        if klane == fx.Int64(0):
+                            if const_expr(SPLIT_KV):
+                                _store_global_v8_f32(o_elem_ptr, o_row_base_off + d_col, o_norm_vec)
+                            else:
+                                _store_global_v8_half(
+                                    o_elem_ptr,
+                                    o_row_base_off + d_col,
+                                    Vec(o_norm_vec).to(elem_dtype),
                                 )
-
-                        for st_idx in range_constexpr(N_SUB_TILES):
-                            o_tmp[dc] = wmma_acc(
-                                cur_v_packs[st_idx],
-                                p_packs_flat[st_idx * PV_K_STEPS + pks],
-                                o_tmp[dc],
+                    else:
+                        if const_expr(SPLIT_KV):
+                            _store_global_v8_f32(o_elem_ptr, o_row_base_off + d_col, o_norm_vec)
+                        else:
+                            _store_global_v8_half(
+                                o_elem_ptr,
+                                o_row_base_off + d_col,
+                                Vec(o_norm_vec).to(elem_dtype),
                             )
 
-                        rocdl.sched_barrier(0)
-                        if const_expr(has_next):
-                            cur_v_packs = next_v_packs
-                o_accs = o_tmp
+                if const_expr(RETURN_LSE):
+                    if klane == fx.Int64(0):
+                        lse_val = row_is_empty.select(
+                            c_neg_inf,
+                            (m_final_log2 + fx.log2(safe_l, fastmath="fast")) * c_ln2,
+                        )
+                        lse_split_off = (
+                            split_idx * stride_lse_split
+                            if const_expr(SPLIT_KV)
+                            else fx.Int64(0)
+                        )
+                        if const_expr(HAS_CU_Q):
+                            lse_off = (
+                                lse_split_off
+                                + q_head_safe * fx.Int64(total_q_tokens)
+                                + (q_seq_start + q_row_safe)
+                            )
+                        else:
+                            lse_off = (
+                                lse_split_off
+                                + (batch_idx * num_heads_q_i64 + q_head_safe) * max_sq_i64
+                                + q_row_safe
+                            )
+                        fx.ptr_store(lse_val, lse_ptr + fx.Int64(lse_off))
 
-            yield_args = [m_running, l_running] + o_accs
-            if const_expr(PREFETCH_K):
-                for bi in range_constexpr(NUM_BATCHES_KV):
-                    yield_args.append(k_vecs_next[bi])
-            loop_results = yield yield_args
-
-        # ---- Epilogue: optional learnable_sink, normalize O, optional LSE ----
-        m_final = loop_results[0]
-        l_final = loop_results[1]
-        o_finals = [loop_results[2 + dc] for dc in range_constexpr(D_CHUNKS)]
-
-        m_final_is_empty = m_final < c_empty_thresh
-        m_final_log2 = m_final_is_empty.select(c_neg_large, m_final * eff_scale_log2)
-        o_extra_scale = c_one_f
-
-        if const_expr(HAS_SINK):
-            sink_val = fx.ptr_load(sink_ptr + fx.Int32(q_head_safe))
-            sink_log2 = sink_val * c_log2e
-            sink_gt = m_final_is_empty | (sink_log2 > m_final_log2)
-            sink_valid = sink_log2 > c_empty_thresh
-            sink_corr = m_final_is_empty.select(
-                c_zero_f, fx.exp2(m_final_log2 - sink_log2, fastmath="fast")
-            )
-            l_when_gt = sink_valid.select(l_final * sink_corr + c_one_f, l_final)
-            l_when_le = sink_valid.select(
-                l_final + fx.exp2(sink_log2 - m_final_log2, fastmath="fast"),
-                l_final,
-            )
-            l_final = sink_gt.select(l_when_gt, l_when_le)
-            o_extra_scale = sink_gt.select(
-                sink_valid.select(sink_corr, c_one_f), c_one_f
-            )
-            m_final_log2 = sink_gt.select(
-                sink_valid.select(sink_log2, m_final_log2), m_final_log2
-            )
-
-        if const_expr(HAS_SINK):
-            row_is_empty = l_final <= c_zero_f
+        if const_expr(HAS_VARLEN_Q):
+            if q_tile_active:
+                _run_workgroup_body()
         else:
-            row_is_empty = m_final_is_empty | (l_final <= c_zero_f)
-        safe_l = row_is_empty.select(c_one_f, l_final)
-        inv_l = row_is_empty.select(c_zero_f, o_extra_scale / safe_l)
-        inv_l_vec = Vec.from_elements([inv_l], fx.Float32).broadcast_to(8)
-
-        o_row_base_off = (
-            batch_idx * stride_ob + q_row_safe * stride_os + q_head_safe * stride_oh
-        )
-        if q_in_bounds:
-            for dc in range_constexpr(D_CHUNKS):
-                o_norm_vec = o_finals[dc] * inv_l_vec
-                o_out = Vec(o_norm_vec).to(elem_dtype)
-                d_col = fx.Int64(dc * D_CHUNK) + klane * fx.Int64(8)
-                _store_global_v8(o_elem_ptr, o_row_base_off + d_col, o_out)
-
-            if const_expr(RETURN_LSE):
-                if klane == fx.Int64(0):
-                    lse_val = row_is_empty.select(
-                        c_neg_inf,
-                        (m_final_log2 + fx.log2(safe_l, fastmath="fast")) * c_ln2,
-                    )
-                    lse_off = (
-                        batch_idx * num_heads_q_i64 + q_head_safe
-                    ) * seq_len_q_i64 + q_row_safe
-                    fx.ptr_store(lse_val, lse_ptr + fx.Int64(lse_off))
+            _run_workgroup_body()
 
     @flyc.jit
     def launch_fa4_fwd(
@@ -1022,11 +1700,28 @@ def build_fa4_fwd_gfx1201_module(
         O: fx.Tensor,
         LSE: fx.Tensor,
         SINK: fx.Tensor,
+        CU_SEQLENS_Q: fx.Tensor,
+        CU_SEQLENS_K: fx.Tensor,
+        SEQUSED_Q: fx.Tensor,
+        SEQUSED_K: fx.Tensor,
+        SP_MASK_CNT: fx.Tensor,
+        SP_MASK_IDX: fx.Tensor,
+        SP_FULL_CNT: fx.Tensor,
+        SP_FULL_IDX: fx.Tensor,
+        AUX0: fx.Tensor,
+        AUX1: fx.Tensor,
+        AUX2: fx.Tensor,
+        AUX3: fx.Tensor,
+        AUX_STRIDES: fx.Tensor,
+        AUX_SCALARS_I32: fx.Tensor,
+        AUX_SCALARS_F32: fx.Tensor,
         batch_size: fx.Int32,
         num_heads_q: fx.Int32,
         num_heads_kv: fx.Int32,
-        seq_len_q: fx.Int32,
-        seq_len_kv: fx.Int32,
+        max_seq_len_q: fx.Int32,
+        max_seq_len_kv: fx.Int32,
+        total_q_tokens: fx.Int32,
+        num_splits: fx.Int32,
         stride_qb: fx.Int64,
         stride_qs: fx.Int64,
         stride_qh: fx.Int64,
@@ -1039,6 +1734,20 @@ def build_fa4_fwd_gfx1201_module(
         stride_ob: fx.Int64,
         stride_os: fx.Int64,
         stride_oh: fx.Int64,
+        stride_o_split: fx.Int64,
+        stride_lse_split: fx.Int64,
+        sp_mc_sb: fx.Int64,
+        sp_mc_sh: fx.Int64,
+        sp_mc_sm: fx.Int64,
+        sp_mi_sb: fx.Int64,
+        sp_mi_sh: fx.Int64,
+        sp_mi_sm: fx.Int64,
+        sp_fc_sb: fx.Int64,
+        sp_fc_sh: fx.Int64,
+        sp_fc_sm: fx.Int64,
+        sp_fi_sb: fx.Int64,
+        sp_fi_sh: fx.Int64,
+        sp_fi_sm: fx.Int64,
         sm_scale: fx.Float32,
         softcap_val: fx.Float32,
         window_left: fx.Int32,
@@ -1046,7 +1755,7 @@ def build_fa4_fwd_gfx1201_module(
         stream: fx.Stream = fx.Stream(None),  # noqa: B008
     ):
         bs_u64 = fx.Uint64(batch_size)
-        sq_u64 = fx.Uint64(seq_len_q)
+        sq_u64 = fx.Uint64(max_seq_len_q)
         if const_expr(PACK_GQA):
             packed_sq = sq_u64 * fx.Uint64(GROUP_SIZE)
             num_q_tiles = (packed_sq + BLOCK_M - 1) // BLOCK_M
@@ -1054,6 +1763,8 @@ def build_fa4_fwd_gfx1201_module(
         else:
             num_q_tiles = (sq_u64 + BLOCK_M - 1) // BLOCK_M
             grid_x = bs_u64 * num_q_tiles * fx.Uint64(num_heads_q)
+
+        grid_y = fx.Uint64(num_splits) if const_expr(SPLIT_KV) else fx.Uint64(1)
 
         fa4_fwd_kernel._func.__name__ = kernel_tag
         passthrough_entries = (
@@ -1078,10 +1789,27 @@ def build_fa4_fwd_gfx1201_module(
             O,
             LSE,
             SINK,
+            CU_SEQLENS_Q,
+            CU_SEQLENS_K,
+            SEQUSED_Q,
+            SEQUSED_K,
+            SP_MASK_CNT,
+            SP_MASK_IDX,
+            SP_FULL_CNT,
+            SP_FULL_IDX,
+            AUX0,
+            AUX1,
+            AUX2,
+            AUX3,
+            AUX_STRIDES,
+            AUX_SCALARS_I32,
+            AUX_SCALARS_F32,
             num_heads_q,
             num_heads_kv,
-            seq_len_q,
-            seq_len_kv,
+            max_seq_len_q,
+            max_seq_len_kv,
+            total_q_tokens,
+            num_splits,
             stride_qb,
             stride_qs,
             stride_qh,
@@ -1094,13 +1822,27 @@ def build_fa4_fwd_gfx1201_module(
             stride_ob,
             stride_os,
             stride_oh,
+            stride_o_split,
+            stride_lse_split,
+            sp_mc_sb,
+            sp_mc_sh,
+            sp_mc_sm,
+            sp_mi_sb,
+            sp_mi_sh,
+            sp_mi_sm,
+            sp_fc_sb,
+            sp_fc_sh,
+            sp_fc_sm,
+            sp_fi_sb,
+            sp_fi_sh,
+            sp_fi_sm,
             sm_scale,
             softcap_val,
             window_left,
             window_right,
             value_attrs=kernel_attrs,
         )
-        launcher.launch(grid=(grid_x, 1, 1), block=(BLOCK_SIZE, 1, 1), stream=stream)
+        launcher.launch(grid=(grid_x, grid_y, 1), block=(BLOCK_SIZE, 1, 1), stream=stream)
 
     launch_fa4_fwd.compile_hints = {
         "fast_fp_math": fast_fp_math,
@@ -1110,15 +1852,16 @@ def build_fa4_fwd_gfx1201_module(
 
     def _launch(*args, **kwargs):
         stream = kwargs.pop("stream", fx.Stream(None))
-        _run_compiled(launch_fa4_fwd, *args, stream)
+        run_compiled(launch_fa4_fwd, *args, stream)
 
     return _launch
 
 
-@lru_cache(maxsize=128)
+@lru_cache(maxsize=256)
 def get_cached_fa4_fwd_gfx1201(
     device_index: int,
     head_dim: int,
+    head_dim_v: int,
     group_size: int,
     causal: bool,
     dtype_str: str,
@@ -1134,10 +1877,26 @@ def get_cached_fa4_fwd_gfx1201(
     rescale_threshold: float,
     ex2_emu_freq: int,
     prefetch_k: bool,
+    q_in_lds: bool,
+    has_cu_seqlens_q: bool,
+    has_cu_seqlens_k: bool,
+    has_seqused_q: bool,
+    has_seqused_k: bool,
+    split_kv: bool,
+    score_mod: Optional[Callable],
+    mask_mod: Optional[Callable],
+    aux_tensor_specs: Tuple[Tuple[str, int], ...],
+    aux_scalar_specs: Tuple[str, ...],
+    has_block_sparse: bool,
+    has_full_blocks: bool,
+    sparse_block_m: int,
+    sparse_block_n: int,
+    sparse_uses_kv_head: bool,
 ):
-    del device_index  # intentionally participates in cache key
+    del device_index
     return build_fa4_fwd_gfx1201_module(
         head_dim=head_dim,
+        head_dim_v=head_dim_v,
         group_size=group_size,
         causal=causal,
         dtype_str=dtype_str,
@@ -1153,40 +1912,208 @@ def get_cached_fa4_fwd_gfx1201(
         rescale_threshold=rescale_threshold,
         ex2_emu_freq=ex2_emu_freq,
         prefetch_k=prefetch_k,
+        q_in_lds=q_in_lds,
+        has_cu_seqlens_q=has_cu_seqlens_q,
+        has_cu_seqlens_k=has_cu_seqlens_k,
+        has_seqused_q=has_seqused_q,
+        has_seqused_k=has_seqused_k,
+        split_kv=split_kv,
+        score_mod=score_mod,
+        mask_mod=mask_mod,
+        aux_tensor_specs=aux_tensor_specs,
+        aux_scalar_specs=aux_scalar_specs,
+        has_block_sparse=has_block_sparse,
+        has_full_blocks=has_full_blocks,
+        sparse_block_m=sparse_block_m,
+        sparse_block_n=sparse_block_n,
+        sparse_uses_kv_head=sparse_uses_kv_head,
     )
 
 
-@lru_cache(maxsize=16)
-def _check_gfx1201_arch(device_index: int) -> None:
+def _prepare_aux_args(aux_tensors, aux_scalars, device):
+    """Validate and pack aux_tensors / aux_scalars for kernel launch."""
     import torch
 
-    arch = torch.cuda.get_device_properties(device_index).gcnArchName
-    if not arch.lower().split(":")[0].startswith("gfx1201"):
-        raise ValueError(f"fwd_fa4_gfx1201 requires gfx1201, got {arch!r}")
+    dummy_i32 = get_dummy_i32(device)
+    dummy_f32 = get_dummy_f32(device)
+
+    aux_tensor_list = list(aux_tensors) if aux_tensors is not None else []
+    if len(aux_tensor_list) > _MAX_AUX_TENSORS:
+        raise ValueError(
+            f"At most {_MAX_AUX_TENSORS} aux_tensors supported, got {len(aux_tensor_list)}"
+        )
+    aux_specs = []
+    padded_tensors = []
+    stride_vals = [0] * (_MAX_AUX_TENSORS * 4)
+    for i, t in enumerate(aux_tensor_list):
+        if not isinstance(t, torch.Tensor) or not t.is_cuda or t.device != device:
+            raise ValueError(f"aux_tensors[{i}] must be a CUDA tensor on {device}")
+        if t.dim() < 1 or t.dim() > 4:
+            raise ValueError(f"aux_tensors[{i}] must be 1D..4D, got {t.dim()}D")
+        torch_dtype_to_flydsl(t.dtype)  # validates dtype
+        aux_specs.append((torch_dtype_tag(t.dtype), int(t.dim())))
+        padded_tensors.append(t)
+        for d in range(t.dim()):
+            stride_vals[i * 4 + d] = int(t.stride(d)) if t.shape[d] > 1 else 0
+    while len(padded_tensors) < _MAX_AUX_TENSORS:
+        padded_tensors.append(dummy_i32)
+
+    if aux_tensor_list:
+        aux_strides_t = torch.tensor(stride_vals, dtype=torch.int64, device=device)
+    else:
+        aux_strides_t = dummy_i32
+
+    scalar_list = list(aux_scalars) if aux_scalars is not None else []
+    if len(scalar_list) > _MAX_AUX_SCALARS:
+        raise ValueError(
+            f"At most {_MAX_AUX_SCALARS} aux_scalars supported, got {len(scalar_list)}"
+        )
+    scalar_specs = []
+    si_vals = [0] * _MAX_AUX_SCALARS
+    sf_vals = [0.0] * _MAX_AUX_SCALARS
+    for i, v in enumerate(scalar_list):
+        _, stag = aux_scalar_to_flydsl_type(v)
+        scalar_specs.append(stag)
+        if stag == "f32":
+            sf_vals[i] = float(v)
+        elif stag == "bool":
+            si_vals[i] = 1 if v else 0
+        else:
+            si_vals[i] = int(v)
+    if scalar_list:
+        aux_si_t = torch.tensor(si_vals, dtype=torch.int32, device=device)
+        aux_sf_t = torch.tensor(sf_vals, dtype=torch.float32, device=device)
+    else:
+        aux_si_t = dummy_i32
+        aux_sf_t = dummy_f32
+
+    return (
+        tuple(aux_specs),
+        tuple(scalar_specs),
+        padded_tensors,
+        aux_strides_t,
+        aux_si_t,
+        aux_sf_t,
+    )
 
 
-_DUMMY_F32_BY_DEVICE: dict[int, object] = {}
-
-
-def _get_dummy_f32(device):
+def _prepare_block_sparse(
+    block_sparse_tensors: Optional[BlockSparseTensorsTorch],
+    *,
+    batch: int,
+    num_heads_q: int,
+    num_heads_kv: int,
+    max_seqlen_q: int,
+    device,
+):
+    """Validate and extract CSR block-sparse tensors + broadcast-aware strides."""
     import torch
 
-    idx = device.index if device.index is not None else torch.cuda.current_device()
-    with _DUMMY_LOCK:
-        t = _DUMMY_F32_BY_DEVICE.get(idx)
-        if t is None:
-            t = torch.empty(1, dtype=torch.float32, device=device)
-            _DUMMY_F32_BY_DEVICE[idx] = t
-        return t
+    dummy_i32 = get_dummy_i32(device)
+    if block_sparse_tensors is None:
+        return (
+            False,
+            False,
+            0,
+            0,
+            False,
+            (dummy_i32, dummy_i32, dummy_i32, dummy_i32),
+            (0,) * 12,
+            None,
+        )
 
+    if not isinstance(block_sparse_tensors, BlockSparseTensorsTorch):
+        raise TypeError(
+            f"block_sparse_tensors must be BlockSparseTensorsTorch, "
+            f"got {type(block_sparse_tensors).__name__}"
+        )
+    mc = block_sparse_tensors.mask_block_cnt
+    mi = block_sparse_tensors.mask_block_idx
+    fc = block_sparse_tensors.full_block_cnt
+    fi = block_sparse_tensors.full_block_idx
 
-def _current_raw_stream(device_index: int) -> int:
-    import torch
+    if mc is None or mi is None:
+        raise ValueError("block_sparse_tensors requires mask_block_cnt and mask_block_idx")
+    if (fc is None) != (fi is None):
+        raise ValueError("full_block_cnt and full_block_idx must both be provided or both None")
 
-    getter = getattr(torch._C, "_cuda_getCurrentRawStream", None)
-    if getter is not None:
-        return getter(device_index)
-    return torch.cuda.current_stream(device_index).cuda_stream
+    for name, t in (("mask_block_cnt", mc), ("mask_block_idx", mi)):
+        if not t.is_cuda or t.device != device or t.dtype != torch.int32:
+            raise ValueError(f"{name} must be an int32 CUDA tensor on {device}")
+    if mc.dim() != 3 or mi.dim() != 4:
+        raise ValueError(
+            f"mask_block_cnt must be 3D (B, H, num_m) and mask_block_idx 4D (B, H, num_m, max_k), "
+            f"got {tuple(mc.shape)} and {tuple(mi.shape)}"
+        )
+    if mi.stride(-1) != 1:
+        mi = mi.contiguous()
+
+    sp_b, sp_h, sp_num_m = mc.shape
+    if sp_b not in (1, batch):
+        raise ValueError(f"mask_block_cnt batch dim {sp_b} incompatible with batch={batch}")
+    if sp_h == 1:
+        uses_kv_head = True
+    elif sp_h == num_heads_q:
+        uses_kv_head = False
+    elif sp_h == num_heads_kv:
+        uses_kv_head = True
+    else:
+        raise ValueError(
+            f"mask_block_cnt head dim {sp_h} incompatible with H_q={num_heads_q}, H_kv={num_heads_kv}"
+        )
+
+    sp_block_size = block_sparse_tensors.block_size
+    if sp_block_size is None:
+        # Infer sparse_block_m if unambiguous, otherwise default to (128, 32).
+        sp_bm = 128 if ((max_seqlen_q + 127) // 128 == sp_num_m) else 64
+        sp_bn = 32
+        sp_block_size = (sp_bm, sp_bn)
+    else:
+        sp_bm, sp_bn = int(sp_block_size[0]), int(sp_block_size[1])
+        expected_m = (max_seqlen_q + sp_bm - 1) // sp_bm
+        if sp_num_m < expected_m:
+            raise ValueError(
+                f"mask_block_cnt num_m={sp_num_m} < expected {expected_m} for block_size={sp_block_size}"
+            )
+
+    mc_sb = int(mc.stride(0)) if sp_b > 1 else 0
+    mc_sh = int(mc.stride(1)) if sp_h > 1 else 0
+    mc_sm = int(mc.stride(2))
+    mi_sb = int(mi.stride(0)) if mi.shape[0] > 1 else 0
+    mi_sh = int(mi.stride(1)) if mi.shape[1] > 1 else 0
+    mi_sm = int(mi.stride(2))
+
+    has_full = fc is not None and fi is not None
+    if has_full:
+        for name, t in (("full_block_cnt", fc), ("full_block_idx", fi)):
+            if not t.is_cuda or t.device != device or t.dtype != torch.int32:
+                raise ValueError(f"{name} must be an int32 CUDA tensor on {device}")
+        if fc.dim() != 3 or fi.dim() != 4:
+            raise ValueError(
+                f"full_block_cnt must be 3D and full_block_idx 4D, got {tuple(fc.shape)} / {tuple(fi.shape)}"
+            )
+        if fi.stride(-1) != 1:
+            fi = fi.contiguous()
+        fc_sb = int(fc.stride(0)) if fc.shape[0] > 1 else 0
+        fc_sh = int(fc.stride(1)) if fc.shape[1] > 1 else 0
+        fc_sm = int(fc.stride(2))
+        fi_sb = int(fi.stride(0)) if fi.shape[0] > 1 else 0
+        fi_sh = int(fi.stride(1)) if fi.shape[1] > 1 else 0
+        fi_sm = int(fi.stride(2))
+    else:
+        fc, fi = dummy_i32, dummy_i32
+        fc_sb = fc_sh = fc_sm = fi_sb = fi_sh = fi_sm = 0
+
+    return (
+        True,
+        has_full,
+        sp_bm,
+        sp_bn,
+        uses_kv_head,
+        (mc, mi, fc, fi),
+        (mc_sb, mc_sh, mc_sm, mi_sb, mi_sh, mi_sm, fc_sb, fc_sh, fc_sm, fi_sb, fi_sh, fi_sm),
+        sp_block_size,
+    )
 
 
 def run_fa4_fwd_gfx1201(
@@ -1194,26 +2121,40 @@ def run_fa4_fwd_gfx1201(
     k,
     v,
     *,
-    softmax_scale: float | None = None,
+    cu_seqlens_q=None,
+    cu_seqlens_k=None,
+    max_seqlen_q: Optional[int] = None,
+    max_seqlen_k: Optional[int] = None,
+    seqused_q=None,
+    seqused_k=None,
+    softmax_scale: Optional[float] = None,
     causal: bool = False,
-    window_size: tuple[int | None, int | None] = (None, None),
+    window_size: Tuple[Optional[int], Optional[int]] = (None, None),
     learnable_sink=None,
     softcap: float = 0.0,
-    pack_gqa: bool | None = None,
+    num_splits: int = 1,
+    pack_gqa: Optional[bool] = None,
+    score_mod: Optional[Callable] = None,
+    mask_mod: Optional[Callable] = None,
+    aux_tensors: Optional[list] = None,
+    aux_scalars: Optional[tuple] = None,
+    block_sparse_tensors: Optional[BlockSparseTensorsTorch] = None,
     return_lse: bool = False,
-    block_m: int | None = None,
-    block_n: int | None = None,
-    waves_per_eu: int | None = None,
+    block_m: Optional[int] = None,
+    block_n: Optional[int] = None,
+    waves_per_eu: Optional[int] = None,
     rescale_threshold: float = 8.0,
     ex2_emu_freq: int = 0,
     prefetch_k: bool = True,
+    q_in_lds: Optional[bool] = None,
     out=None,
 ):
-    """Execute the FA4 gfx1201 forward kernel on BSHD tensors.
+    """Execute the FA4 gfx1201 BF16/FP16 forward kernel (dense BSHD or varlen THD).
 
     Returns:
-        ``(out, lse)`` where ``lse`` is an FP32 tensor of shape
-        ``(batch, num_heads_q, seqlen_q)`` when ``return_lse=True``, else ``None``.
+        ``(out, lse)`` where ``out`` has shape ``(*q.shape[:-1], v.shape[-1])``
+        and ``lse`` is an FP32 tensor of shape ``(B, H_q, S_q)`` (dense) or
+        ``(H_q, total_q)`` (packed varlen Q) when ``return_lse=True``, else ``None``.
     """
     import torch
 
@@ -1223,36 +2164,122 @@ def run_fa4_fwd_gfx1201(
         raise ValueError(f"q/k/v must reside on the same device: {q.device}/{k.device}/{v.device}")
 
     dev_idx = q.device.index
-    _check_gfx1201_arch(dev_idx)
+    check_gfx1201_arch(dev_idx)
 
-    if q.dim() != 4 or k.dim() != 4 or v.dim() != 4:
-        raise ValueError(f"expected 4D BSHD tensors, got {q.dim()}/{k.dim()}/{v.dim()}")
-    if k.shape != v.shape:
-        raise ValueError(f"k/v shapes must match, got {tuple(k.shape)}/{tuple(v.shape)}")
     if not (q.dtype == k.dtype == v.dtype):
         raise ValueError(f"q/k/v dtypes must match: {q.dtype}/{k.dtype}/{v.dtype}")
-
-    batch, seqlen_q, num_heads_q, head_dim = q.shape
-    batch_k, seqlen_kv, num_heads_kv, head_dim_k = k.shape
-    if batch != batch_k or head_dim != head_dim_k:
-        raise ValueError(
-            f"q/k batch and head_dim must match, got q={tuple(q.shape)}, k={tuple(k.shape)}"
-        )
-    if num_heads_q % num_heads_kv != 0:
-        raise ValueError(
-            f"num_heads_q ({num_heads_q}) must be divisible by num_heads_kv ({num_heads_kv})"
-        )
-    if head_dim not in (64, 128):
-        raise ValueError(f"Phase 1 fwd_fa4_gfx1201 supports head_dim in (64, 128), got {head_dim}")
-    if batch == 0 or seqlen_q == 0 or seqlen_kv == 0 or num_heads_q == 0:
-        raise ValueError("batch, seqlen_q, seqlen_kv, and num_heads must all be non-zero")
-
     if q.dtype == torch.bfloat16:
         dtype_str = "bf16"
     elif q.dtype == torch.float16:
         dtype_str = "f16"
     else:
-        raise ValueError(f"Phase 1 fwd_fa4_gfx1201 supports bf16/f16, got {q.dtype!r}")
+        raise ValueError(f"fwd_fa4_gfx1201 supports bf16/f16, got {q.dtype!r}")
+
+    has_cu_q = cu_seqlens_q is not None
+    has_cu_k = cu_seqlens_k is not None
+    has_su_q = seqused_q is not None
+    has_su_k = seqused_k is not None
+
+    # Validate varlen index tensors and extract shapes/strides.
+    if has_cu_q:
+        if q.dim() != 3:
+            raise ValueError(f"with cu_seqlens_q, q must be 3D (total_q, H, D), got {q.dim()}D")
+        if not cu_seqlens_q.is_cuda or cu_seqlens_q.dtype != torch.int32 or cu_seqlens_q.dim() != 1:
+            raise ValueError("cu_seqlens_q must be a 1D int32 CUDA tensor")
+        cu_seqlens_q = cu_seqlens_q.contiguous()
+        batch = int(cu_seqlens_q.shape[0] - 1)
+        total_q, num_heads_q, head_dim_qk = q.shape
+        if max_seqlen_q is None:
+            if has_su_q:
+                max_seqlen_q = int(seqused_q.max().item()) if batch > 0 else 0
+            else:
+                max_seqlen_q = int((cu_seqlens_q[1:] - cu_seqlens_q[:-1]).max().item()) if batch > 0 else 0
+        else:
+            max_seqlen_q = int(max_seqlen_q)
+    else:
+        if q.dim() != 4:
+            raise ValueError(f"expected 4D BSHD q tensor, got {q.dim()}D")
+        batch, seqlen_q, num_heads_q, head_dim_qk = q.shape
+        total_q = batch * seqlen_q
+        max_seqlen_q = seqlen_q if max_seqlen_q is None else int(max_seqlen_q)
+
+    if has_cu_k:
+        if k.dim() != 3 or v.dim() != 3:
+            raise ValueError(f"with cu_seqlens_k, k/v must be 3D, got {k.dim()}D/{v.dim()}D")
+        if not cu_seqlens_k.is_cuda or cu_seqlens_k.dtype != torch.int32 or cu_seqlens_k.dim() != 1:
+            raise ValueError("cu_seqlens_k must be a 1D int32 CUDA tensor")
+        cu_seqlens_k = cu_seqlens_k.contiguous()
+        batch_k = int(cu_seqlens_k.shape[0] - 1)
+        total_k, num_heads_kv, head_dim_k = k.shape
+        total_v, num_heads_v, head_dim_v = v.shape
+        if total_k != total_v or num_heads_kv != num_heads_v:
+            raise ValueError(f"k/v leading shapes must match: {tuple(k.shape)} vs {tuple(v.shape)}")
+        if max_seqlen_k is None:
+            if has_su_k:
+                max_seqlen_k = int(seqused_k.max().item()) if batch_k > 0 else 0
+            else:
+                max_seqlen_k = int((cu_seqlens_k[1:] - cu_seqlens_k[:-1]).max().item()) if batch_k > 0 else 0
+        else:
+            max_seqlen_k = int(max_seqlen_k)
+    else:
+        if k.dim() != 4 or v.dim() != 4:
+            raise ValueError(f"expected 4D BSHD k/v tensors, got {k.dim()}D/{v.dim()}D")
+        batch_k, seqlen_kv, num_heads_kv, head_dim_k = k.shape
+        batch_v, seqlen_v, num_heads_v, head_dim_v = v.shape
+        if (batch_k, seqlen_kv, num_heads_kv) != (batch_v, seqlen_v, num_heads_v):
+            raise ValueError(f"k/v (B, Sk, Hkv) must match: {tuple(k.shape)} vs {tuple(v.shape)}")
+        max_seqlen_k = seqlen_kv if max_seqlen_k is None else int(max_seqlen_k)
+
+    if batch != batch_k or head_dim_qk != head_dim_k:
+        raise ValueError(
+            f"q/k batch and head_dim must match, got batch={batch}/{batch_k}, D={head_dim_qk}/{head_dim_k}"
+        )
+    if num_heads_q % num_heads_kv != 0:
+        raise ValueError(
+            f"num_heads_q ({num_heads_q}) must be divisible by num_heads_kv ({num_heads_kv})"
+        )
+    if head_dim_qk < 16 or head_dim_qk > 256 or head_dim_qk % 8 != 0:
+        raise ValueError(
+            f"head_dim_qk must be a multiple of 8 in [16, 256], got {head_dim_qk}"
+        )
+    if head_dim_v < 16 or head_dim_v > 256 or head_dim_v % 8 != 0:
+        raise ValueError(
+            f"head_dim_v must be a multiple of 8 in [16, 256], got {head_dim_v}"
+        )
+
+    if has_su_q:
+        if not seqused_q.is_cuda or seqused_q.dtype != torch.int32 or seqused_q.shape != (batch,):
+            raise ValueError(f"seqused_q must be int32 CUDA tensor of shape ({batch},)")
+        seqused_q = seqused_q.contiguous()
+    if has_su_k:
+        if not seqused_k.is_cuda or seqused_k.dtype != torch.int32 or seqused_k.shape != (batch,):
+            raise ValueError(f"seqused_k must be int32 CUDA tensor of shape ({batch},)")
+        seqused_k = seqused_k.contiguous()
+
+    # In dense non-varlen mode, reject 0 dimensions cleanly as before.
+    if not (has_cu_q or has_cu_k or has_su_q or has_su_k):
+        if batch == 0 or max_seqlen_q == 0 or max_seqlen_k == 0 or num_heads_q == 0:
+            raise ValueError("batch, seqlen_q, seqlen_kv, and num_heads must all be non-zero")
+    else:
+        if num_heads_q == 0:
+            raise ValueError("num_heads must be non-zero")
+
+    out_shape = (total_q, num_heads_q, head_dim_v) if has_cu_q else (batch, q.shape[1], num_heads_q, head_dim_v)
+    lse_shape = (num_heads_q, total_q) if has_cu_q else (batch, num_heads_q, q.shape[1])
+
+    # Fast return when varlen batch has 0 active query tokens.
+    if batch == 0 or total_q == 0 or max_seqlen_q == 0:
+        out_empty = (
+            torch.zeros(out_shape, dtype=q.dtype, device=q.device)
+            if out is None
+            else out.zero_()
+        )
+        lse_empty = (
+            torch.full(lse_shape, float("-inf"), dtype=torch.float32, device=q.device)
+            if return_lse
+            else None
+        )
+        return out_empty, lse_empty
 
     # Ensure innermost head_dim is contiguous (arbitrary B/S/H strides are supported zero-copy!).
     if q.stride(-1) != 1:
@@ -1262,19 +2289,31 @@ def run_fa4_fwd_gfx1201(
     if v.stride(-1) != 1:
         v = v.contiguous()
 
+    if has_cu_q:
+        stride_qb, stride_qs, stride_qh = 0, q.stride(0), q.stride(1)
+    else:
+        stride_qb, stride_qs, stride_qh = q.stride(0), q.stride(1), q.stride(2)
+    if has_cu_k:
+        stride_kb, stride_ks, stride_kh = 0, k.stride(0), k.stride(1)
+        stride_vb, stride_vs, stride_vh = 0, v.stride(0), v.stride(1)
+    else:
+        stride_kb, stride_ks, stride_kh = k.stride(0), k.stride(1), k.stride(2)
+        stride_vb, stride_vs, stride_vh = v.stride(0), v.stride(1), v.stride(2)
+
     # Validate 32-bit V# buffer descriptor span for per-(batch, kv_head) K/V slices.
-    k_span_bytes = ((seqlen_kv - 1) * k.stride(1) + head_dim) * 2
-    v_span_bytes = ((seqlen_kv - 1) * v.stride(1) + head_dim) * 2
-    if k_span_bytes > _MAX_BUFFER_DESC_BYTES or v_span_bytes > _MAX_BUFFER_DESC_BYTES:
-        raise ValueError(
-            f"K/V per-(batch, kv_head) slice span ({max(k_span_bytes, v_span_bytes)} bytes) "
-            f"exceeds gfx1201 32-bit V# buffer descriptor limit ({_MAX_BUFFER_DESC_BYTES} bytes)"
-        )
+    if max_seqlen_k > 0:
+        k_span_bytes = ((max_seqlen_k - 1) * stride_ks + head_dim_qk) * 2
+        v_span_bytes = ((max_seqlen_k - 1) * stride_vs + head_dim_v) * 2
+        if k_span_bytes > MAX_BUFFER_DESC_BYTES or v_span_bytes > MAX_BUFFER_DESC_BYTES:
+            raise ValueError(
+                f"K/V per-(batch, kv_head) slice span ({max(k_span_bytes, v_span_bytes)} bytes) "
+                f"exceeds gfx1201 32-bit V# buffer descriptor limit ({MAX_BUFFER_DESC_BYTES} bytes)"
+            )
 
     sm_scale = (
         float(softmax_scale)
         if softmax_scale is not None
-        else 1.0 / host_math.sqrt(head_dim)
+        else 1.0 / host_math.sqrt(head_dim_qk)
     )
     if not host_math.isfinite(sm_scale) or sm_scale <= 0.0:
         raise ValueError(f"softmax_scale must be positive finite, got {sm_scale}")
@@ -1290,9 +2329,7 @@ def run_fa4_fwd_gfx1201(
     if int(ex2_emu_freq) < 0:
         raise ValueError(f"ex2_emu_freq must be >= 0, got {ex2_emu_freq}")
 
-    # Normalize & clamp window_size=(left, right) per FlashAttention-4 convention:
-    # clamping prevents 32-bit signed int wraparound in kernel masking arithmetic,
-    # and window_size=(*, 0) canonicalizes to causal scheduling.
+    # Normalize & clamp window_size=(left, right).
     w_left, w_right = window_size
     if w_left is not None and w_left < 0:
         w_left = None
@@ -1301,9 +2338,9 @@ def run_fa4_fwd_gfx1201(
     if causal:
         w_right = 0 if w_right is None else min(w_right, 0)
     if w_left is not None:
-        w_left = min(int(w_left), seqlen_kv)
+        w_left = min(int(w_left), max(max_seqlen_k, 1))
     if w_right is not None:
-        w_right = min(int(w_right), seqlen_q)
+        w_right = min(int(w_right), max(max_seqlen_q, 1))
     eff_causal = bool(causal or (w_right == 0))
     has_window_left = w_left is not None
     has_window_right = w_right is not None
@@ -1322,52 +2359,164 @@ def run_fa4_fwd_gfx1201(
             )
         sink_f32 = learnable_sink.to(torch.float32).contiguous()
     else:
-        sink_f32 = _get_dummy_f32(q.device)
+        sink_f32 = get_dummy_f32(q.device)
+
+    (
+        has_bs,
+        has_full_bs,
+        sp_bm,
+        sp_bn,
+        sp_uses_kv_head,
+        sp_tensors,
+        sp_strides,
+        sp_block_size,
+    ) = _prepare_block_sparse(
+        block_sparse_tensors,
+        batch=batch,
+        num_heads_q=num_heads_q,
+        num_heads_kv=num_heads_kv,
+        max_seqlen_q=max_seqlen_q,
+        device=q.device,
+    )
+    (
+        aux_tensor_specs,
+        aux_scalar_specs,
+        aux_padded_tensors,
+        aux_strides_t,
+        aux_si_t,
+        aux_sf_t,
+    ) = _prepare_aux_args(aux_tensors, aux_scalars, q.device)
 
     group_size = num_heads_q // num_heads_kv
     if pack_gqa is None:
-        # Pack GQA when group_size > 1 and query sequence is short enough that
-        # un-packed tiles would under-utilize K/V reuse.
-        use_pack_gqa = group_size > 1 and seqlen_q < 512
+        use_pack_gqa = (
+            group_size > 1
+            and max_seqlen_q < 512
+            and not has_bs
+        )
     else:
         use_pack_gqa = bool(pack_gqa) and group_size > 1
 
-    # Softcap caps logits to [-softcap, +softcap]; disable lazy rescaling if
-    # softcap is active or user requested 0.0.
-    eff_rescale = 0.0 if has_softcap else rescale_f
+    # Resolve Split-KV split count.
+    if num_splits is None:
+        num_splits_req = 1
+    else:
+        num_splits_req = int(num_splits)
+        if num_splits_req < 0:
+            raise ValueError(f"num_splits must be >= 0 (0 = auto), got {num_splits_req}")
 
+    # Pick initial tiles (may refine once num_splits is resolved).
+    prelim_split = num_splits_req == 0 or num_splits_req > 1
     def_bm, def_bn, def_wpe = pick_fa4_gfx1201_tiles(
-        seqlen_q,
-        seqlen_kv,
-        head_dim,
+        max_seqlen_q,
+        max_seqlen_k,
+        head_dim_qk,
         eff_causal,
+        head_dim_v=head_dim_v,
         has_window=has_window_left or has_window_right,
+        split_kv=prelim_split,
+        has_block_sparse=has_bs,
+        sparse_block_size=sp_block_size,
     )
     bm = def_bm if block_m is None else int(block_m)
     bn = def_bn if block_n is None else int(block_n)
     wpe = def_wpe if waves_per_eu is None else int(waves_per_eu)
+    if use_pack_gqa and has_bs:
+        use_pack_gqa = (
+            sp_uses_kv_head
+            and (bm % group_size == 0)
+            and (sp_bm % (bm // group_size) == 0)
+        )
+
+    if num_splits_req == 0:
+        eff_num_splits = choose_auto_num_splits(
+            batch=batch,
+            max_seqlen_q=max_seqlen_q,
+            max_seqlen_kv=max_seqlen_k,
+            num_heads_grid=num_heads_kv if use_pack_gqa else num_heads_q,
+            block_m=bm,
+            block_n=bn,
+            pack_gqa=use_pack_gqa,
+            group_size=group_size,
+            num_cus=get_device_num_cus(dev_idx),
+        )
+        # Re-select non-split tiles if auto heuristic chose num_splits == 1.
+        if eff_num_splits == 1 and block_m is None and block_n is None and waves_per_eu is None:
+            bm, bn, wpe = pick_fa4_gfx1201_tiles(
+                max_seqlen_q,
+                max_seqlen_k,
+                head_dim_qk,
+                eff_causal,
+                head_dim_v=head_dim_v,
+                has_window=has_window_left or has_window_right,
+                split_kv=False,
+                has_block_sparse=has_bs,
+                sparse_block_size=sp_block_size,
+            )
+    else:
+        eff_num_splits = num_splits_req
+
+    use_split_kv = eff_num_splits > 1
+    d_qk_pad = _pad_hdim(head_dim_qk)
+    d_v_pad = _pad_hdim(head_dim_v)
+    use_q_in_lds = (d_qk_pad + d_v_pad > 320) if q_in_lds is None else bool(q_in_lds)
+    eff_prefetch_k = bool(prefetch_k) and (not has_bs) and (not use_q_in_lds)
+    eff_rescale = 0.0 if (has_softcap or score_mod is not None) else rescale_f
 
     if out is None:
-        out_t = torch.empty(q.shape, dtype=q.dtype, device=q.device)
+        out_final = torch.empty(out_shape, dtype=q.dtype, device=q.device)
     else:
-        if out.shape != q.shape or out.dtype != q.dtype or out.device != q.device:
-            raise ValueError(f"out must match q ({q.shape}, {q.dtype}, {q.device})")
-        out_t = (
+        if tuple(out.shape) != out_shape or out.dtype != q.dtype or out.device != q.device:
+            raise ValueError(f"out must match ({out_shape}, {q.dtype}, {q.device})")
+        out_final = (
             out
             if out.stride(-1) == 1
-            else torch.empty(q.shape, dtype=q.dtype, device=q.device)
+            else torch.empty(out_shape, dtype=q.dtype, device=q.device)
         )
 
-    if return_lse:
-        lse_t = torch.empty(
-            (batch, num_heads_q, seqlen_q), dtype=torch.float32, device=q.device
-        )
+    if use_split_kv:
+        out_partial = torch.empty((eff_num_splits, *out_shape), dtype=torch.float32, device=q.device)
+        lse_partial = torch.empty((eff_num_splits, *lse_shape), dtype=torch.float32, device=q.device)
+        o_kernel_t = out_partial
+        lse_kernel_t = lse_partial
+        stride_o_split = out_partial.stride(0)
+        stride_lse_split = lse_partial.stride(0)
+        if has_cu_q:
+            stride_ob, stride_os, stride_oh = 0, out_partial.stride(1), out_partial.stride(2)
+        else:
+            stride_ob, stride_os, stride_oh = (
+                out_partial.stride(1),
+                out_partial.stride(2),
+                out_partial.stride(3),
+            )
     else:
-        lse_t = _get_dummy_f32(q.device)
+        o_kernel_t = out_final
+        lse_kernel_t = (
+            torch.empty(lse_shape, dtype=torch.float32, device=q.device)
+            if return_lse
+            else get_dummy_f32(q.device)
+        )
+        stride_o_split = 0
+        stride_lse_split = 0
+        if has_cu_q:
+            stride_ob, stride_os, stride_oh = 0, out_final.stride(0), out_final.stride(1)
+        else:
+            stride_ob, stride_os, stride_oh = (
+                out_final.stride(0),
+                out_final.stride(1),
+                out_final.stride(2),
+            )
+
+    dummy_i32 = get_dummy_i32(q.device)
+    cu_q_t = cu_seqlens_q if has_cu_q else dummy_i32
+    cu_k_t = cu_seqlens_k if has_cu_k else dummy_i32
+    su_q_t = seqused_q if has_su_q else dummy_i32
+    su_k_t = seqused_k if has_su_k else dummy_i32
 
     exe = get_cached_fa4_fwd_gfx1201(
         device_index=dev_idx,
-        head_dim=head_dim,
+        head_dim=head_dim_qk,
+        head_dim_v=head_dim_v,
         group_size=group_size,
         causal=eff_causal,
         dtype_str=dtype_str,
@@ -1376,47 +2525,97 @@ def run_fa4_fwd_gfx1201(
         has_softcap=has_softcap,
         has_sink=has_sink,
         pack_gqa=use_pack_gqa,
-        return_lse=return_lse,
+        return_lse=return_lse or use_split_kv,
         block_m=bm,
         block_n=bn,
         waves_per_eu=wpe,
         rescale_threshold=eff_rescale,
         ex2_emu_freq=int(ex2_emu_freq),
-        prefetch_k=bool(prefetch_k),
+        prefetch_k=eff_prefetch_k,
+        q_in_lds=use_q_in_lds,
+        has_cu_seqlens_q=has_cu_q,
+        has_cu_seqlens_k=has_cu_k,
+        has_seqused_q=has_su_q,
+        has_seqused_k=has_su_k,
+        split_kv=use_split_kv,
+        score_mod=score_mod,
+        mask_mod=mask_mod,
+        aux_tensor_specs=aux_tensor_specs,
+        aux_scalar_specs=aux_scalar_specs,
+        has_block_sparse=has_bs,
+        has_full_blocks=has_full_bs,
+        sparse_block_m=sp_bm,
+        sparse_block_n=sp_bn,
+        sparse_uses_kv_head=sp_uses_kv_head,
     )
     exe(
         q,
         k,
         v,
-        out_t,
-        lse_t,
+        o_kernel_t,
+        lse_kernel_t,
         sink_f32,
+        cu_q_t,
+        cu_k_t,
+        su_q_t,
+        su_k_t,
+        sp_tensors[0],
+        sp_tensors[1],
+        sp_tensors[2],
+        sp_tensors[3],
+        aux_padded_tensors[0],
+        aux_padded_tensors[1],
+        aux_padded_tensors[2],
+        aux_padded_tensors[3],
+        aux_strides_t,
+        aux_si_t,
+        aux_sf_t,
         batch,
         num_heads_q,
         num_heads_kv,
-        seqlen_q,
-        seqlen_kv,
-        q.stride(0),
-        q.stride(1),
-        q.stride(2),
-        k.stride(0),
-        k.stride(1),
-        k.stride(2),
-        v.stride(0),
-        v.stride(1),
-        v.stride(2),
-        out_t.stride(0),
-        out_t.stride(1),
-        out_t.stride(2),
+        max_seqlen_q,
+        max_seqlen_k,
+        total_q,
+        eff_num_splits,
+        stride_qb,
+        stride_qs,
+        stride_qh,
+        stride_kb,
+        stride_ks,
+        stride_kh,
+        stride_vb,
+        stride_vs,
+        stride_vh,
+        stride_ob,
+        stride_os,
+        stride_oh,
+        stride_o_split,
+        stride_lse_split,
+        *sp_strides,
         sm_scale,
         softcap_f if has_softcap else 1.0,
         win_left_i32,
         win_right_i32,
-        stream=fx.Stream(_current_raw_stream(dev_idx)),
+        stream=fx.Stream(current_raw_stream(dev_idx)),
     )
 
-    if out is not None and out_t is not out:
-        out.copy_(out_t)
-        out_t = out
+    if use_split_kv:
+        out_final, lse_final = run_fa4_combine_gfx1201(
+            out_partial,
+            lse_partial,
+            out=out_final,
+            out_dtype=q.dtype,
+            cu_seqlens=cu_seqlens_q if has_cu_q else None,
+            seqused=seqused_q if has_su_q else None,
+            max_seqlen_q=max_seqlen_q,
+            return_lse=return_lse,
+            lse_layout="hq" if has_cu_q else "bhq",
+        )
+    else:
+        lse_final = lse_kernel_t if return_lse else None
 
-    return out_t, (lse_t if return_lse else None)
+    if out is not None and out_final is not out:
+        out.copy_(out_final)
+        out_final = out
+
+    return out_final, lse_final
