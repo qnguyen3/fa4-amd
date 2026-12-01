@@ -18,6 +18,7 @@ Key RDNA 4 + FA4 architectural features:
 """
 
 import math as host_math
+import threading
 from functools import lru_cache
 
 import flydsl.compiler as flyc
@@ -33,6 +34,12 @@ from flydsl.utils import env as _fly_env
 _LOG2E = 1.4426950408889634
 _LN2 = 0.6931471805599453
 _GFX1201_LDS_CAPACITY_BYTES = 65536
+# AMDGPU V# buffer descriptors use 32-bit byte offsets/num_records; cap at 2 GiB
+# per (batch, kv_head) slice to stay safe against both signed and unsigned wrap.
+_MAX_BUFFER_DESC_BYTES = (1 << 31) - 1
+
+_COMPILE_LOCK = threading.Lock()
+_DUMMY_LOCK = threading.Lock()
 
 # Degree-3 minimax polynomial for 2^x on x in [0, 1) (from FlashAttention-4 utils.py).
 _POLY_EX2_DEG3 = (
@@ -70,13 +77,19 @@ def _compile_and_run(exe, *args):
 def _run_compiled(exe, *args):
     """Compile on first call and dispatch via cached CompiledFunction thereafter."""
     if _fly_env.compile.compile_only:
-        _compile_and_run(exe, *args)
+        with _COMPILE_LOCK:
+            _compile_and_run(exe, *args)
         return
     cf = getattr(exe, "_cf", None)
     if cf is not None:
         cf(*args)
         return
-    exe._cf = _compile_and_run(exe, *args)
+    with _COMPILE_LOCK:
+        cf = getattr(exe, "_cf", None)
+        if cf is None:
+            exe._cf = _compile_and_run(exe, *args)
+            return
+    cf(*args)
 
 
 def get_fa4_fwd_lds_bytes(head_dim: int, block_n: int) -> int:
@@ -209,12 +222,13 @@ def build_fa4_fwd_gfx1201_module(
     class SharedStorage:
         kv: fx.Array[elem_numeric_cls, LDS_TOTAL_ELEMS, 16]
 
+    rt_tag = f"{RESCALE_THRESHOLD:g}".replace(".", "p")
     kernel_tag = (
         f"fa4_fwd_gfx1201_{dtype_str}_d{HEAD_DIM}_g{GROUP_SIZE}"
-        f"_bm{BLOCK_M}_bn{BLOCK_N}_c{int(CAUSAL)}_wl{int(HAS_WINDOW_LEFT)}"
-        f"_wr{int(HAS_WINDOW_RIGHT)}_sc{int(HAS_SOFTCAP)}_sk{int(HAS_SINK)}"
-        f"_pg{int(PACK_GQA)}_lse{int(RETURN_LSE)}_rt{int(RESCALE_THRESHOLD > 0)}"
-        f"_ex{EX2_EMU_FREQ}_pk{int(PREFETCH_K)}"
+        f"_bm{BLOCK_M}_bn{BLOCK_N}_wpe{waves_per_eu}_c{int(CAUSAL)}"
+        f"_wl{int(HAS_WINDOW_LEFT)}_wr{int(HAS_WINDOW_RIGHT)}"
+        f"_sc{int(HAS_SOFTCAP)}_sk{int(HAS_SINK)}_pg{int(PACK_GQA)}"
+        f"_lse{int(RETURN_LSE)}_rt{rt_tag}_ex{EX2_EMU_FREQ}_pk{int(PREFETCH_K)}"
     )
 
     @flyc.kernel(known_block_size=[BLOCK_SIZE, 1, 1])
@@ -353,7 +367,8 @@ def build_fa4_fwd_gfx1201_module(
 
         def _exp2_poly(x):
             """FA4 degree-3 Horner polynomial approximation of 2^x on VALU FMA."""
-            x_clamped = _fmax(x, fx.Float32(-126.0))
+            # Clamp to -127.0 (not -126.0) so masked entries produce exponent 0 -> exact 0.0.
+            x_clamped = _fmax(x, fx.Float32(-127.0))
             xf = fx.math.floor(x_clamped)
             frac = x_clamped - xf
             p = fx.Float32(_POLY_EX2_DEG3[3])
@@ -372,6 +387,9 @@ def build_fa4_fwd_gfx1201_module(
         lane = tid % WARP_SIZE
         lane16 = lane % 16
         klane = lane // 16
+        tid_i32 = fx.Int32(tid)
+        lane16_i32 = fx.Int32(lane16)
+        klane_i32 = fx.Int32(klane)
         wave_q_offset = wave_id * ROWS_PER_WAVE
 
         seq_len_q_i64 = fx.Int64(seq_len_q)
@@ -479,13 +497,13 @@ def build_fa4_fwd_gfx1201_module(
 
         def coop_store_k_lds(vecs):
             for batch in range_constexpr(NUM_BATCHES_KV):
-                linear_chunk = tid + fx.Int64(batch * BLOCK_SIZE)
-                lds_row = linear_chunk // THREADS_PER_ROW_LOAD
-                load_lane = linear_chunk % THREADS_PER_ROW_LOAD
-                load_col = load_lane * VEC_WIDTH
-                lds_idx = lds_row * K_STRIDE + load_col
+                linear_chunk_i32 = tid_i32 + fx.Int32(batch * BLOCK_SIZE)
+                lds_row = linear_chunk_i32 // fx.Int32(THREADS_PER_ROW_LOAD)
+                load_lane = linear_chunk_i32 % fx.Int32(THREADS_PER_ROW_LOAD)
+                load_col = load_lane * fx.Int32(VEC_WIDTH)
+                lds_idx = lds_row * fx.Int32(K_STRIDE) + load_col
                 if const_expr(KV_NEEDS_GUARD):
-                    if linear_chunk < fx.Int64(NUM_KV_CHUNKS):
+                    if linear_chunk_i32 < fx.Int32(NUM_KV_CHUNKS):
                         lds_store(lds_idx, vecs[batch])
                 else:
                     lds_store(lds_idx, vecs[batch])
@@ -547,13 +565,18 @@ def build_fa4_fwd_gfx1201_module(
 
         def _load_v_transposed(st_kv_base_val, pks_val, dc_val):
             """Single 128-bit ds_load_b128 from transposed bank-staggered V_T[d, kv]."""
-            d_pos = fx.Int64(dc_val * D_CHUNK) + lane16
-            stagger_elems = (d_pos // fx.Int64(8)) * fx.Int64(8)
+            d_pos = fx.Int32(dc_val * D_CHUNK) + lane16_i32
+            stagger_elems = (d_pos >> fx.Int32(3)) << fx.Int32(3)
             kv_col = (
-                fx.Int64(st_kv_base_val + pks_val * PV_K_STEP)
-                + klane * WMMA_LANE_K
+                fx.Int32(st_kv_base_val + pks_val * PV_K_STEP)
+                + klane_i32 * fx.Int32(WMMA_LANE_K)
             )
-            v_lds_idx = fx.Int64(LDS_V_BASE) + d_pos * V_T_STRIDE + stagger_elems + kv_col
+            v_lds_idx = (
+                fx.Int32(LDS_V_BASE)
+                + d_pos * fx.Int32(V_T_STRIDE)
+                + stagger_elems
+                + kv_col
+            )
             return Vec(lds_load(v_lds_idx, 8))
 
         # ---- Load Q tile into VGPRs (held resident across all KV tiles) ----
@@ -704,21 +727,22 @@ def build_fa4_fwd_gfx1201_module(
             else:
                 wave_needs_kv_tile = True
 
-            # ---- GEMM1: S = K @ Q^T (software-pipelined K LDS loads + WMMA) ----
-            s_accs = [c_zero_v8f32 for _ in range(NUM_S_ACCS)]
-
+            # ---- GEMM1 + Softmax + P-pack (skipped completely by idle causal/window waves) ----
             def _load_k_step(ks_val):
-                k_col = fx.Int64(ks_val * K_STEP_QK) + klane * WMMA_LANE_K
+                k_col = fx.Int32(ks_val * K_STEP_QK) + klane_i32 * fx.Int32(WMMA_LANE_K)
                 packs = []
                 for st_idx in range_constexpr(N_SUB_TILES):
                     st_base_row = st_idx * K_SUB_N
-                    k_row_a = lane16 + fx.Int64(st_base_row)
-                    k_row_b = lane16 + fx.Int64(st_base_row + 16)
-                    packs.append(Vec(lds_load(k_row_a * K_STRIDE + k_col, 8)))
-                    packs.append(Vec(lds_load(k_row_b * K_STRIDE + k_col, 8)))
+                    k_row_a = lane16_i32 + fx.Int32(st_base_row)
+                    k_row_b = lane16_i32 + fx.Int32(st_base_row + 16)
+                    packs.append(Vec(lds_load(k_row_a * fx.Int32(K_STRIDE) + k_col, 8)))
+                    packs.append(Vec(lds_load(k_row_b * fx.Int32(K_STRIDE) + k_col, 8)))
                 return packs
 
+            p_packs_flat = [c_zero_v8half for _ in range(NUM_S_ACCS)]
+
             if wave_needs_kv_tile:
+                s_accs = [c_zero_v8f32 for _ in range(NUM_S_ACCS)]
                 cur_k_packs = _load_k_step(0)
                 for ks in range_constexpr(K_STEPS_QK):
                     has_next_k = const_expr(ks + 1 < K_STEPS_QK)
@@ -737,140 +761,145 @@ def build_fa4_fwd_gfx1201_module(
                     if const_expr(has_next_k):
                         cur_k_packs = next_k_packs
 
-            # Flatten S fragments in logical column order.
-            s_raw = []
-            for acc in range_constexpr(NUM_S_ACCS):
-                for r in range_constexpr(8):
-                    s_raw.append(fx.Vector(s_accs[acc])[r])
-
-            # ---- Optional logit softcap: softcap * tanh(s * scale / softcap) ----
-            if const_expr(HAS_SOFTCAP):
-                s_capped = []
-                for idx in range_constexpr(NUM_S_VALS):
-                    x_scaled = s_raw[idx] * pre_tanh_scale
-                    # Overflow-safe tanh: t = exp2(-|2*log2e*x|), |tanh| = (1-t)/(1+t)
-                    abs_x = fx.absf(x_scaled)
-                    t = fx.exp2(c_zero_f - abs_x, fastmath="fast")
-                    abs_th = (c_one_f - t) / (c_one_f + t)
-                    th = (x_scaled >= c_zero_f).select(abs_th, c_zero_f - abs_th)
-                    s_capped.append(th * softcap_val)
-                s_raw = s_capped
-
-            # ---- Masking (skipped completely on interior tiles) ----
-            kv_end_i32 = kv_start_i32 + fx.Int32(BLOCK_N)
-            needs_tail = kv_end_i32 > seq_len_kv
-            if const_expr(HAS_WINDOW_RIGHT and HAS_WINDOW_LEFT):
-                tile_needs_mask = (
-                    needs_tail
-                    | (kv_end_i32 - fx.Int32(1) > tile_min_col_max_i32)
-                    | (kv_start_i32 < tile_max_col_min_i32)
-                )
-            elif const_expr(HAS_WINDOW_RIGHT):
-                tile_needs_mask = needs_tail | (
-                    kv_end_i32 - fx.Int32(1) > tile_min_col_max_i32
-                )
-            elif const_expr(HAS_WINDOW_LEFT):
-                tile_needs_mask = needs_tail | (kv_start_i32 < tile_max_col_min_i32)
-            else:
-                tile_needs_mask = needs_tail
-
-            if tile_needs_mask:
-                klane_off_i32 = fx.Int32(klane) * fx.Int32(8)
-                s_masked = []
+                # Flatten S fragments in logical column order.
+                s_raw = []
                 for acc in range_constexpr(NUM_S_ACCS):
                     for r in range_constexpr(8):
-                        idx = acc * 8 + r
-                        col_i32 = (
-                            kv_start_i32
-                            + fx.Int32(acc * 16 + r)
-                            + klane_off_i32
-                        )
-                        oob = col_i32 >= seq_len_kv
-                        if const_expr(HAS_WINDOW_RIGHT):
-                            oob = oob | (col_i32 > col_max_i32)
-                        if const_expr(HAS_WINDOW_LEFT):
-                            oob = oob | (col_i32 < col_min_i32)
-                        s_masked.append(oob.select(c_neg_large, s_raw[idx]))
-                s_raw = s_masked
+                        s_raw.append(fx.Vector(s_accs[acc])[r])
 
-            # ---- Online Softmax with FA4 conditional O-rescaling ----
-            local_max = s_raw[0]
-            for r in range_constexpr(NUM_S_VALS - 1):
-                local_max = _fmax(local_max, s_raw[r + 1])
-            peer_max = reduction_peer(local_max)
-            row_max = _fmax(local_max, peer_max)
-            m_candidate = _fmax(m_running, row_max)
+                # ---- Optional logit softcap: softcap * tanh(s * scale / softcap) ----
+                if const_expr(HAS_SOFTCAP):
+                    s_capped = []
+                    for idx in range_constexpr(NUM_S_VALS):
+                        x_scaled = s_raw[idx] * pre_tanh_scale
+                        # Overflow-safe tanh: t = exp2(-|2*log2e*x|), |tanh| = (1-t)/(1+t)
+                        abs_x = fx.absf(x_scaled)
+                        t = fx.exp2(c_zero_f - abs_x, fastmath="fast")
+                        abs_th = (c_one_f - t) / (c_one_f + t)
+                        th = (x_scaled >= c_zero_f).select(abs_th, c_zero_f - abs_th)
+                        s_capped.append(th * softcap_val)
+                    s_raw = s_capped
 
-            m_cand_is_empty = m_candidate < c_empty_thresh
-            m_run_is_empty = m_running < c_empty_thresh
-            m_cand_safe = m_cand_is_empty.select(c_zero_f, m_candidate)
-
-            diff_m_scaled = (m_running - m_cand_safe) * eff_scale_log2
-
-            if const_expr(RESCALE_THRESHOLD > 0.0):
-                # FA4 lazy rescaling: if old max was valid and shifted by less
-                # than RESCALE_THRESHOLD log2 units, keep m_running and skip O rescale!
-                skip_rescale = (~m_run_is_empty) & (
-                    diff_m_scaled >= fx.Float32(-RESCALE_THRESHOLD)
-                )
-                m_new = skip_rescale.select(m_running, m_candidate)
-                m_new_safe = (m_new < c_empty_thresh).select(c_zero_f, m_new)
-                corr_raw = fx.exp2(diff_m_scaled, fastmath="fast")
-                corr = skip_rescale.select(
-                    c_one_f, m_run_is_empty.select(c_zero_f, corr_raw)
-                )
-                lane_needs_rescale = (~skip_rescale) & (~m_run_is_empty)
-                any_rescale_mask = fx.Int32(
-                    rocdl.ballot(T.i32, extract_to_ir_values(lane_needs_rescale)[0])
-                )
-                wave_needs_rescale = any_rescale_mask != fx.Int32(0)
-            else:
-                m_new = m_candidate
-                m_new_safe = m_cand_safe
-                corr = m_run_is_empty.select(
-                    c_zero_f, fx.exp2(diff_m_scaled, fastmath="fast")
-                )
-                wave_needs_rescale = True
-
-            neg_scaled_max = c_zero_f - (eff_scale_log2 * m_new_safe)
-
-            p_vals = []
-            local_sum = c_zero_f
-            for r in range_constexpr(NUM_S_VALS):
-                diff = fx.math.fma(s_raw[r], eff_scale_log2, neg_scaled_max)
-                if const_expr(EX2_EMU_FREQ > 0 and (r % EX2_EMU_FREQ == 0)):
-                    p = _exp2_poly(diff)
+                # ---- Masking (skipped completely on interior tiles) ----
+                kv_end_i32 = kv_start_i32 + fx.Int32(BLOCK_N)
+                needs_tail = kv_end_i32 > seq_len_kv
+                if const_expr(HAS_WINDOW_RIGHT and HAS_WINDOW_LEFT):
+                    tile_needs_mask = (
+                        needs_tail
+                        | (kv_end_i32 - fx.Int32(1) > tile_min_col_max_i32)
+                        | (kv_start_i32 < tile_max_col_min_i32)
+                    )
+                elif const_expr(HAS_WINDOW_RIGHT):
+                    tile_needs_mask = needs_tail | (
+                        kv_end_i32 - fx.Int32(1) > tile_min_col_max_i32
+                    )
+                elif const_expr(HAS_WINDOW_LEFT):
+                    tile_needs_mask = needs_tail | (kv_start_i32 < tile_max_col_min_i32)
                 else:
-                    p = fx.exp2(diff, fastmath="fast")
-                p_vals.append(p)
-                local_sum = local_sum + p
+                    tile_needs_mask = needs_tail
 
-            peer_sum = reduction_peer(local_sum)
-            tile_sum = local_sum + peer_sum
-            l_new = corr * l_running + tile_sum
+                if tile_needs_mask:
+                    klane_off_i32 = klane_i32 * fx.Int32(8)
+                    s_masked = []
+                    for acc in range_constexpr(NUM_S_ACCS):
+                        for r in range_constexpr(8):
+                            idx = acc * 8 + r
+                            col_i32 = (
+                                kv_start_i32
+                                + fx.Int32(acc * 16 + r)
+                                + klane_off_i32
+                            )
+                            oob = col_i32 >= seq_len_kv
+                            if const_expr(HAS_WINDOW_RIGHT):
+                                oob = oob | (col_i32 > col_max_i32)
+                            if const_expr(HAS_WINDOW_LEFT):
+                                oob = oob | (col_i32 < col_min_i32)
+                            s_masked.append(oob.select(c_neg_large, s_raw[idx]))
+                    s_raw = s_masked
 
-            if const_expr(RESCALE_THRESHOLD > 0.0):
-                if wave_needs_rescale:
+                # ---- Online Softmax with FA4 conditional O-rescaling ----
+                local_max = s_raw[0]
+                for r in range_constexpr(NUM_S_VALS - 1):
+                    local_max = _fmax(local_max, s_raw[r + 1])
+                peer_max = reduction_peer(local_max)
+                row_max = _fmax(local_max, peer_max)
+                m_candidate = _fmax(m_running, row_max)
+
+                m_cand_is_empty = m_candidate < c_empty_thresh
+                m_run_is_empty = m_running < c_empty_thresh
+                m_cand_safe = m_cand_is_empty.select(c_zero_f, m_candidate)
+
+                diff_m_scaled = (m_running - m_cand_safe) * eff_scale_log2
+
+                if const_expr(RESCALE_THRESHOLD > 0.0):
+                    # FA4 lazy rescaling: if old max was valid and shifted by less
+                    # than RESCALE_THRESHOLD log2 units, keep m_running and skip both
+                    # corr exp2 and all O-accumulator multiplies!
+                    skip_rescale = (~m_run_is_empty) & (
+                        diff_m_scaled >= fx.Float32(-RESCALE_THRESHOLD)
+                    )
+                    m_new = skip_rescale.select(m_running, m_candidate)
+                    m_new_safe = (m_new < c_empty_thresh).select(c_zero_f, m_new)
+                    lane_needs_rescale = (~skip_rescale) & (~m_run_is_empty)
+                    any_rescale_mask = fx.Int32(
+                        rocdl.ballot(T.i32, extract_to_ir_values(lane_needs_rescale)[0])
+                    )
+                    wave_needs_rescale = any_rescale_mask != fx.Int32(0)
+                    corr = m_run_is_empty.select(c_zero_f, c_one_f)
+                else:
+                    m_new = m_candidate
+                    m_new_safe = m_cand_safe
+                    corr = m_run_is_empty.select(
+                        c_zero_f, fx.exp2(diff_m_scaled, fastmath="fast")
+                    )
+                    wave_needs_rescale = True
+
+                neg_scaled_max = c_zero_f - (eff_scale_log2 * m_new_safe)
+
+                p_vals = []
+                local_sum = c_zero_f
+                for r in range_constexpr(NUM_S_VALS):
+                    diff = fx.math.fma(s_raw[r], eff_scale_log2, neg_scaled_max)
+                    if const_expr(EX2_EMU_FREQ > 0 and (r % EX2_EMU_FREQ == 0)):
+                        p = _exp2_poly(diff)
+                    else:
+                        p = fx.exp2(diff, fastmath="fast")
+                    p_vals.append(p)
+                    local_sum = local_sum + p
+
+                peer_sum = reduction_peer(local_sum)
+                tile_sum = local_sum + peer_sum
+
+                if const_expr(RESCALE_THRESHOLD > 0.0):
+                    if wave_needs_rescale:
+                        corr_raw = fx.exp2(diff_m_scaled, fastmath="fast")
+                        corr = skip_rescale.select(
+                            c_one_f, m_run_is_empty.select(c_zero_f, corr_raw)
+                        )
+                        corr_vec = Vec.from_elements([corr], fx.Float32).broadcast_to(8)
+                        o_tmp_r = [
+                            o_accs[dc] * corr_vec for dc in range_constexpr(D_CHUNKS)
+                        ]
+                        o_accs = o_tmp_r
+                else:
                     corr_vec = Vec.from_elements([corr], fx.Float32).broadcast_to(8)
                     o_tmp_r = [
                         o_accs[dc] * corr_vec for dc in range_constexpr(D_CHUNKS)
                     ]
                     o_accs = o_tmp_r
-            else:
-                corr_vec = Vec.from_elements([corr], fx.Float32).broadcast_to(8)
-                for dc in range_constexpr(D_CHUNKS):
-                    o_accs[dc] = o_accs[dc] * corr_vec
 
-            # ---- Pack P fragments immediately to halve live P VGPRs across barrier ----
-            p_packs_all = []
-            for st_idx in range_constexpr(N_SUB_TILES):
-                p_packs_st = []
-                for pks in range_constexpr(PV_K_STEPS):
-                    acc_idx = st_idx * 2 + pks
-                    p_base = acc_idx * 8
-                    p_slice = [p_vals[p_base + j] for j in range(8)]
-                    p_packs_st.append(_pack_half_v8(p_slice))
-                p_packs_all.append(p_packs_st)
+                m_running = m_new
+                l_running = corr * l_running + tile_sum
+
+                # ---- Pack P fragments immediately to halve live P VGPRs across barrier ----
+                p_packs_tmp = []
+                for st_idx in range_constexpr(N_SUB_TILES):
+                    for pks in range_constexpr(PV_K_STEPS):
+                        acc_idx = st_idx * 2 + pks
+                        p_base = acc_idx * 8
+                        p_slice = [p_vals[p_base + j] for j in range(8)]
+                        p_packs_tmp.append(_pack_half_v8(p_slice))
+                p_packs_flat = p_packs_tmp
 
             # ---- Store V transposed in LDS & synchronize ----
             coop_store_v_lds_transposed(v_vecs_cur)
@@ -911,7 +940,7 @@ def build_fa4_fwd_gfx1201_module(
                         for st_idx in range_constexpr(N_SUB_TILES):
                             o_tmp[dc] = wmma_acc(
                                 cur_v_packs[st_idx],
-                                p_packs_all[st_idx][pks],
+                                p_packs_flat[st_idx * PV_K_STEPS + pks],
                                 o_tmp[dc],
                             )
 
@@ -919,9 +948,6 @@ def build_fa4_fwd_gfx1201_module(
                         if const_expr(has_next):
                             cur_v_packs = next_v_packs
                 o_accs = o_tmp
-
-            m_running = m_new
-            l_running = l_new
 
             yield_args = [m_running, l_running] + o_accs
             if const_expr(PREFETCH_K):
@@ -959,7 +985,10 @@ def build_fa4_fwd_gfx1201_module(
                 sink_valid.select(sink_log2, m_final_log2), m_final_log2
             )
 
-        row_is_empty = l_final <= c_zero_f
+        if const_expr(HAS_SINK):
+            row_is_empty = l_final <= c_zero_f
+        else:
+            row_is_empty = m_final_is_empty | (l_final <= c_zero_f)
         safe_l = row_is_empty.select(c_one_f, l_final)
         inv_l = row_is_empty.select(c_zero_f, o_extra_scale / safe_l)
         inv_l_vec = Vec.from_elements([inv_l], fx.Float32).broadcast_to(8)
@@ -1143,11 +1172,12 @@ def _get_dummy_f32(device):
     import torch
 
     idx = device.index if device.index is not None else torch.cuda.current_device()
-    t = _DUMMY_F32_BY_DEVICE.get(idx)
-    if t is None:
-        t = torch.empty(1, dtype=torch.float32, device=device)
-        _DUMMY_F32_BY_DEVICE[idx] = t
-    return t
+    with _DUMMY_LOCK:
+        t = _DUMMY_F32_BY_DEVICE.get(idx)
+        if t is None:
+            t = torch.empty(1, dtype=torch.float32, device=device)
+            _DUMMY_F32_BY_DEVICE[idx] = t
+        return t
 
 
 def _current_raw_stream(device_index: int) -> int:
@@ -1232,17 +1262,37 @@ def run_fa4_fwd_gfx1201(
     if v.stride(-1) != 1:
         v = v.contiguous()
 
+    # Validate 32-bit V# buffer descriptor span for per-(batch, kv_head) K/V slices.
+    k_span_bytes = ((seqlen_kv - 1) * k.stride(1) + head_dim) * 2
+    v_span_bytes = ((seqlen_kv - 1) * v.stride(1) + head_dim) * 2
+    if k_span_bytes > _MAX_BUFFER_DESC_BYTES or v_span_bytes > _MAX_BUFFER_DESC_BYTES:
+        raise ValueError(
+            f"K/V per-(batch, kv_head) slice span ({max(k_span_bytes, v_span_bytes)} bytes) "
+            f"exceeds gfx1201 32-bit V# buffer descriptor limit ({_MAX_BUFFER_DESC_BYTES} bytes)"
+        )
+
     sm_scale = (
         float(softmax_scale)
         if softmax_scale is not None
         else 1.0 / host_math.sqrt(head_dim)
     )
+    if not host_math.isfinite(sm_scale) or sm_scale <= 0.0:
+        raise ValueError(f"softmax_scale must be positive finite, got {sm_scale}")
+
     softcap_f = float(softcap)
-    if softcap_f < 0.0:
-        raise ValueError(f"softcap must be >= 0, got {softcap_f}")
+    if not host_math.isfinite(softcap_f) or softcap_f < 0.0:
+        raise ValueError(f"softcap must be finite and >= 0, got {softcap_f}")
     has_softcap = softcap_f > 0.0
 
-    # Normalize window_size=(left, right) per FlashAttention convention.
+    rescale_f = float(rescale_threshold)
+    if not host_math.isfinite(rescale_f) or rescale_f < 0.0:
+        raise ValueError(f"rescale_threshold must be finite and >= 0, got {rescale_f}")
+    if int(ex2_emu_freq) < 0:
+        raise ValueError(f"ex2_emu_freq must be >= 0, got {ex2_emu_freq}")
+
+    # Normalize & clamp window_size=(left, right) per FlashAttention-4 convention:
+    # clamping prevents 32-bit signed int wraparound in kernel masking arithmetic,
+    # and window_size=(*, 0) canonicalizes to causal scheduling.
     w_left, w_right = window_size
     if w_left is not None and w_left < 0:
         w_left = None
@@ -1250,6 +1300,11 @@ def run_fa4_fwd_gfx1201(
         w_right = None
     if causal:
         w_right = 0 if w_right is None else min(w_right, 0)
+    if w_left is not None:
+        w_left = min(int(w_left), seqlen_kv)
+    if w_right is not None:
+        w_right = min(int(w_right), seqlen_q)
+    eff_causal = bool(causal or (w_right == 0))
     has_window_left = w_left is not None
     has_window_right = w_right is not None
     win_left_i32 = int(w_left) if has_window_left else -1
@@ -1279,13 +1334,13 @@ def run_fa4_fwd_gfx1201(
 
     # Softcap caps logits to [-softcap, +softcap]; disable lazy rescaling if
     # softcap is active or user requested 0.0.
-    eff_rescale = 0.0 if has_softcap else float(rescale_threshold)
+    eff_rescale = 0.0 if has_softcap else rescale_f
 
     def_bm, def_bn, def_wpe = pick_fa4_gfx1201_tiles(
         seqlen_q,
         seqlen_kv,
         head_dim,
-        causal,
+        eff_causal,
         has_window=has_window_left or has_window_right,
     )
     bm = def_bm if block_m is None else int(block_m)
@@ -1293,11 +1348,15 @@ def run_fa4_fwd_gfx1201(
     wpe = def_wpe if waves_per_eu is None else int(waves_per_eu)
 
     if out is None:
-        out_t = torch.empty_like(q)
+        out_t = torch.empty(q.shape, dtype=q.dtype, device=q.device)
     else:
         if out.shape != q.shape or out.dtype != q.dtype or out.device != q.device:
             raise ValueError(f"out must match q ({q.shape}, {q.dtype}, {q.device})")
-        out_t = out if out.stride(-1) == 1 else torch.empty_like(q)
+        out_t = (
+            out
+            if out.stride(-1) == 1
+            else torch.empty(q.shape, dtype=q.dtype, device=q.device)
+        )
 
     if return_lse:
         lse_t = torch.empty(
@@ -1310,7 +1369,7 @@ def run_fa4_fwd_gfx1201(
         device_index=dev_idx,
         head_dim=head_dim,
         group_size=group_size,
-        causal=causal,
+        causal=eff_causal,
         dtype_str=dtype_str,
         has_window_left=has_window_left,
         has_window_right=has_window_right,

@@ -76,6 +76,7 @@ def flash_attn_func(
         ``return_lse=True`` else ``None``.
     """
     from .kernels.fwd_fa4_gfx1201 import run_fa4_fwd_gfx1201
+    import torch
 
     if qv is not None:
         raise NotImplementedError("MLA qv is planned for Phase 2")
@@ -91,9 +92,20 @@ def flash_attn_func(
         raise NotImplementedError("block_sparse_tensors are planned for Phase 2")
     if scales is not None:
         raise NotImplementedError("FP8 scales are planned for Phase 2")
+    if torch.is_grad_enabled() and any(
+        t is not None and t.requires_grad for t in (q, k, v, learnable_sink)
+    ):
+        raise NotImplementedError(
+            "Autograd / backward pass is planned for Phase 3; wrap inference calls in torch.no_grad()"
+        )
     del deterministic  # forward pass is always deterministic
 
-    cfg = config if isinstance(config, FwdConfig) else FwdConfig()
+    if config is None:
+        cfg = FwdConfig()
+    elif isinstance(config, FwdConfig):
+        cfg = config
+    else:
+        raise TypeError(f"config must be FwdConfig or None, got {type(config).__name__}")
     return run_fa4_fwd_gfx1201(
         q,
         k,

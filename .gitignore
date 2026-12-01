@@ -32,5 +32,9 @@ ref/aiter/
 rocprof_*/
 traces/
 
+# Secrets / local environment
+.env
+.env.*
+
 # Local planning docs
 plans/

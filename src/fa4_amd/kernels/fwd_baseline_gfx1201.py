@@ -10,6 +10,7 @@ WMMA, online softmax, and pipelined V loads. It requires ``head_dim >= 64`` and
 
 import math as host_math
 import os
+import threading
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -58,10 +59,14 @@ def _compile_and_run(exe, *args):
         raise
 
 
+_BASELINE_COMPILE_LOCK = threading.Lock()
+
+
 def _run_compiled(exe, *args, specialization_key=None):
     """Compile on first call and dispatch via the cached CompiledFunction thereafter."""
     if _fly_env.compile.compile_only:
-        _compile_and_run(exe, *args)
+        with _BASELINE_COMPILE_LOCK:
+            _compile_and_run(exe, *args)
         return
     if specialization_key is None:
         cf = getattr(exe, "_cf", None)
@@ -71,13 +76,22 @@ def _run_compiled(exe, *args, specialization_key=None):
     if cf is not None:
         cf(*args)
         return
-    cf = _compile_and_run(exe, *args)
-    if specialization_key is None:
-        exe._cf = cf
-    else:
-        if not hasattr(exe, "_cf_by_specialization"):
-            exe._cf_by_specialization = {}
-        exe._cf_by_specialization[specialization_key] = cf
+    with _BASELINE_COMPILE_LOCK:
+        if specialization_key is None:
+            cf = getattr(exe, "_cf", None)
+        else:
+            cache = getattr(exe, "_cf_by_specialization", None)
+            cf = cache.get(specialization_key) if cache is not None else None
+        if cf is None:
+            cf = _compile_and_run(exe, *args)
+            if specialization_key is None:
+                exe._cf = cf
+            else:
+                if not hasattr(exe, "_cf_by_specialization"):
+                    exe._cf_by_specialization = {}
+                exe._cf_by_specialization[specialization_key] = cf
+            return
+    cf(*args)
 
 
 def kv_load_schedule(block_size, head_dim, block_n, vec_width):
@@ -955,6 +969,12 @@ def run_baseline_fwd_gfx1201(
 
     batch, seq_len_real, num_heads, head_dim = q.shape
     seq_len_kv_real = k.shape[1]
+    if batch == 0 or seq_len_real == 0 or seq_len_kv_real == 0 or num_heads == 0:
+        raise ValueError("batch, seqlen_q, seqlen_kv, and num_heads must all be non-zero")
+    if out is not None and (
+        out.shape != q.shape or out.dtype != q.dtype or out.device != q.device
+    ):
+        raise ValueError(f"out must match q ({q.shape}, {q.dtype}, {q.device})")
     is_cross = seq_len_real != seq_len_kv_real
     if causal and is_cross:
         raise ValueError("baseline kernel does not support causal cross-attention")

@@ -166,13 +166,14 @@ def assert_close_fa4(
 
 
 def assert_lse_close(lse: torch.Tensor, lse_ref: torch.Tensor, *, dtype: torch.dtype) -> None:
+    del dtype  # LSE is computed and stored in FP32 regardless of Q/K/V dtype.
     assert lse.shape == lse_ref.shape
     assert lse.dtype == torch.float32
     ref_neginf = torch.isneginf(lse_ref)
     assert torch.equal(torch.isneginf(lse), ref_neginf), "LSE -inf mask mismatch"
     finite = ~ref_neginf
     if finite.any():
-        tol = 2e-2 if dtype == torch.bfloat16 else 5e-3
+        tol = 1e-3
         max_err = (lse[finite] - lse_ref[finite]).abs().max().item()
         assert max_err <= tol, f"LSE max abs err {max_err:.6f} > {tol}"
 
@@ -476,3 +477,404 @@ def test_fa4_fwd_optimization_knobs(
     assert_close_fa4(out, ref_fp32, ref_lp, dtype=dtype)
     assert lse is not None
     assert_lse_close(lse, lse_ref, dtype=dtype)
+
+
+@pytest.mark.fa4
+def test_fa4_fwd_return_lse_false() -> None:
+    """Verify return_lse=False returns (out, None) with valid output."""
+    from fa4_amd import flash_attn_func
+
+    device = _require_gfx1201()
+    torch.manual_seed(81)
+    q = torch.randn(2, 131, 8, 128, device=device, dtype=torch.bfloat16)
+    k = torch.randn(2, 131, 4, 128, device=device, dtype=torch.bfloat16)
+    v = torch.randn(2, 131, 4, 128, device=device, dtype=torch.bfloat16)
+
+    out, lse = flash_attn_func(q, k, v, causal=True, return_lse=False)
+    ref_fp32 = sdpa_math_reference(q, k, v, causal=True, compute_dtype=torch.float32)
+    ref_lp = sdpa_math_reference(q, k, v, causal=True, compute_dtype=torch.bfloat16)
+
+    assert lse is None
+    assert_close_fa4(out, ref_fp32, ref_lp, dtype=torch.bfloat16)
+
+
+@pytest.mark.fa4
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("causal", [False, True])
+def test_fa4_fwd_d64_large_seq_and_extended(dtype: torch.dtype, causal: bool) -> None:
+    """Exercise D=64 (256, 64) causal tile path, KV_NEEDS_GUARD=True, and D=64 extended features."""
+    from fa4_amd import FwdConfig, flash_attn_func
+
+    device = _require_gfx1201()
+    torch.manual_seed(82)
+    # seqlen=1025 triggers (256, 64, 2) for D=64 causal=True and tests unaligned tail.
+    q = torch.randn(1, 1025, 8, 64, device=device, dtype=dtype)
+    k = torch.randn(1, 1025, 4, 64, device=device, dtype=dtype)
+    v = torch.randn(1, 1025, 4, 64, device=device, dtype=dtype)
+
+    out, lse = flash_attn_func(q, k, v, causal=causal, return_lse=True)
+    ref_fp32, lse_ref = eager_attention_reference(
+        q, k, v, causal=causal, compute_dtype=torch.float32
+    )
+    ref_lp, _ = eager_attention_reference(q, k, v, causal=causal, compute_dtype=dtype)
+    assert_close_fa4(out, ref_fp32, ref_lp, dtype=dtype)
+    assert lse is not None
+    assert_lse_close(lse, lse_ref, dtype=dtype)
+
+    # D=64 with (256, 32) exercises KV_NEEDS_GUARD=True (512 threads, 256 KV chunks),
+    # combined with window + softcap + learnable_sink + pack_gqa.
+    q2 = torch.randn(2, 200, 8, 64, device=device, dtype=dtype) * 1.5
+    k2 = torch.randn(2, 150, 4, 64, device=device, dtype=dtype) * 1.5
+    v2 = torch.randn(2, 150, 4, 64, device=device, dtype=dtype)
+    sink = torch.linspace(-1.5, 2.0, 8, device=device, dtype=torch.float32)
+    out2, lse2 = flash_attn_func(
+        q2,
+        k2,
+        v2,
+        causal=causal,
+        window_size=(48, 0 if causal else 24),
+        softcap=30.0,
+        learnable_sink=sink,
+        pack_gqa=True,
+        return_lse=True,
+        config=FwdConfig(block_m=256, block_n=32),
+    )
+    ref2_fp32, lse2_ref = eager_attention_reference(
+        q2,
+        k2,
+        v2,
+        causal=causal,
+        window_size=(48, 0 if causal else 24),
+        softcap=30.0,
+        learnable_sink=sink,
+        compute_dtype=torch.float32,
+    )
+    ref2_lp, _ = eager_attention_reference(
+        q2,
+        k2,
+        v2,
+        causal=causal,
+        window_size=(48, 0 if causal else 24),
+        softcap=30.0,
+        learnable_sink=sink,
+        compute_dtype=dtype,
+    )
+    assert_close_fa4(out2, ref2_fp32, ref2_lp, dtype=dtype)
+    assert lse2 is not None
+    assert_lse_close(lse2, lse2_ref, dtype=dtype)
+
+
+@pytest.mark.fa4
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("num_heads,num_heads_kv", [(8, 4), (12, 4)])
+@pytest.mark.parametrize("pack_gqa", [False, True])
+def test_fa4_fwd_gqa_ratio2_and_nonpow2(
+    dtype: torch.dtype,
+    num_heads: int,
+    num_heads_kv: int,
+    pack_gqa: bool,
+) -> None:
+    """Validate GQA ratio 2 and non-power-of-2 ratio 3 with pack_gqa, window, and sink."""
+    from fa4_amd import flash_attn_func
+
+    device = _require_gfx1201()
+    torch.manual_seed(83)
+    q = torch.randn(2, 137, num_heads, 128, device=device, dtype=dtype)
+    k = torch.randn(2, 199, num_heads_kv, 128, device=device, dtype=dtype)
+    v = torch.randn(2, 199, num_heads_kv, 128, device=device, dtype=dtype)
+    sink = torch.linspace(-1.0, 2.5, num_heads, device=device, dtype=torch.float32)
+
+    out, lse = flash_attn_func(
+        q,
+        k,
+        v,
+        causal=True,
+        window_size=(40, 0),
+        learnable_sink=sink,
+        pack_gqa=pack_gqa,
+        return_lse=True,
+    )
+    ref_fp32, lse_ref = eager_attention_reference(
+        q, k, v, causal=True, window_size=(40, 0), learnable_sink=sink, compute_dtype=torch.float32
+    )
+    ref_lp, _ = eager_attention_reference(
+        q, k, v, causal=True, window_size=(40, 0), learnable_sink=sink, compute_dtype=dtype
+    )
+    assert_close_fa4(out, ref_fp32, ref_lp, dtype=dtype)
+    assert lse is not None
+    assert_lse_close(lse, lse_ref, dtype=dtype)
+
+
+@pytest.mark.fa4
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("num_heads_kv", [8, 2])
+def test_fa4_fwd_poly_ex2_empty_rows_regression(dtype: torch.dtype, num_heads_kv: int) -> None:
+    """Regression: _exp2_poly must produce exact 0 on all-masked rows (no V leakage, LSE=-inf)."""
+    from fa4_amd import FwdConfig, flash_attn_func
+
+    device = _require_gfx1201()
+    torch.manual_seed(84)
+    q = torch.randn(2, 200, 8, 128, device=device, dtype=dtype)
+    k = torch.randn(2, 100, num_heads_kv, 128, device=device, dtype=dtype)
+    v_const = torch.ones(2, 100, num_heads_kv, 128, device=device, dtype=dtype) * 10.0
+    cfg = FwdConfig(ex2_emu_freq=2)
+
+    out_c, lse_c = flash_attn_func(q, k, v_const, causal=True, return_lse=True, config=cfg)
+    assert out_c[:, :100].abs().max().item() == 0.0
+    assert lse_c is not None and torch.isneginf(lse_c[:, :, :100]).all()
+
+    v = torch.randn(2, 100, num_heads_kv, 128, device=device, dtype=dtype)
+    out, lse = flash_attn_func(q, k, v, causal=True, return_lse=True, config=cfg)
+    ref_fp32, lse_ref = eager_attention_reference(q, k, v, causal=True, compute_dtype=torch.float32)
+    ref_lp, _ = eager_attention_reference(q, k, v, causal=True, compute_dtype=dtype)
+
+    assert_close_fa4(out, ref_fp32, ref_lp, dtype=dtype)
+    assert lse is not None
+    assert_lse_close(lse, lse_ref, dtype=dtype)
+
+
+@pytest.mark.fa4
+def test_fa4_fwd_window_edge_cases_regression() -> None:
+    """Regression: huge window_size clamping, (None, 0) causal canonicalization, 1-sided & tight windows."""
+    from fa4_amd import flash_attn_func
+    from fa4_amd.kernels.fwd_fa4_gfx1201 import get_cached_fa4_fwd_gfx1201
+
+    device = _require_gfx1201()
+    torch.manual_seed(85)
+    q = torch.randn(1, 256, 4, 128, device=device, dtype=torch.bfloat16)
+    k = torch.randn(1, 256, 4, 128, device=device, dtype=torch.bfloat16)
+    v = torch.randn(1, 256, 4, 128, device=device, dtype=torch.bfloat16)
+
+    # Huge sentinel window must not overflow 32-bit kernel arithmetic.
+    out_huge, lse_huge = flash_attn_func(
+        q, k, v, window_size=(2**31 - 1, 2**31 - 1), return_lse=True
+    )
+    ref_full, lse_full = eager_attention_reference(q, k, v, compute_dtype=torch.float32)
+    ref_full_lp, _ = eager_attention_reference(q, k, v, compute_dtype=torch.bfloat16)
+    assert_close_fa4(out_huge, ref_full, ref_full_lp, dtype=torch.bfloat16)
+    assert lse_huge is not None
+    assert_lse_close(lse_huge, lse_full, dtype=torch.bfloat16)
+
+    # window_size=(None, 0) canonicalizes to causal=True and reuses the same cached HSACO.
+    get_cached_fa4_fwd_gfx1201.cache_clear()
+    out_c1, lse_c1 = flash_attn_func(q, k, v, causal=True, return_lse=True)
+    out_c2, lse_c2 = flash_attn_func(q, k, v, causal=False, window_size=(None, 0), return_lse=True)
+    assert torch.equal(out_c1, out_c2)
+    assert lse_c1 is not None and lse_c2 is not None and torch.equal(lse_c1, lse_c2)
+    assert get_cached_fa4_fwd_gfx1201.cache_info().misses == 1
+
+    # One-sided windows and tight window at seqlen=1024 (BM=256).
+    q_lg = torch.randn(1, 1024, 8, 128, device=device, dtype=torch.bfloat16)
+    k_lg = torch.randn(1, 1024, 2, 128, device=device, dtype=torch.bfloat16)
+    v_lg = torch.randn(1, 1024, 2, 128, device=device, dtype=torch.bfloat16)
+    for ws in [(32, None), (None, 32), (10, 10)]:
+        out_w, lse_w = flash_attn_func(q_lg, k_lg, v_lg, window_size=ws, return_lse=True)
+        ref_w, lse_rw = eager_attention_reference(
+            q_lg, k_lg, v_lg, window_size=ws, compute_dtype=torch.float32
+        )
+        ref_w_lp, _ = eager_attention_reference(
+            q_lg, k_lg, v_lg, window_size=ws, compute_dtype=torch.bfloat16
+        )
+        assert_close_fa4(out_w, ref_w, ref_w_lp, dtype=torch.bfloat16)
+        assert lse_w is not None
+        assert_lse_close(lse_w, lse_rw, dtype=torch.bfloat16)
+
+
+@pytest.mark.fa4
+def test_fa4_fwd_adversarial_rescale_threshold() -> None:
+    """Verify wave-divergent rescale_threshold (even lanes jump > 8 log2, odd lanes skip)."""
+    from fa4_amd import FwdConfig, flash_attn_func
+
+    device = _require_gfx1201()
+    torch.manual_seed(86)
+    q = torch.randn(1, 256, 4, 128, device=device, dtype=torch.bfloat16) * 0.1
+    k = torch.randn(1, 512, 4, 128, device=device, dtype=torch.bfloat16) * 0.1
+    v = torch.randn(1, 512, 4, 128, device=device, dtype=torch.bfloat16)
+    q[:, 0::2] = 3.0
+    k[:, :256] = -0.5
+    k[:, 256:] = 3.0
+
+    out, lse = flash_attn_func(
+        q, k, v, causal=False, return_lse=True, config=FwdConfig(rescale_threshold=8.0)
+    )
+    ref_fp32, lse_ref = eager_attention_reference(q, k, v, causal=False, compute_dtype=torch.float32)
+    ref_lp, _ = eager_attention_reference(q, k, v, causal=False, compute_dtype=torch.bfloat16)
+    assert_close_fa4(out, ref_fp32, ref_lp, dtype=torch.bfloat16)
+    assert lse is not None
+    assert_lse_close(lse, lse_ref, dtype=torch.bfloat16)
+
+
+@pytest.mark.fa4
+def test_fa4_fwd_transposed_broadcast_and_nan_tail() -> None:
+    """Verify transposed BHSD->BSHD returns contiguous BSHD, broadcasted K/V, and NaN tail OOB isolation."""
+    from fa4_amd import flash_attn_func
+
+    device = _require_gfx1201()
+    torch.manual_seed(87)
+
+    # Transposed BHSD -> BSHD must return contiguous BSHD output.
+    qb = torch.randn(2, 8, 257, 128, device=device, dtype=torch.bfloat16).transpose(1, 2)
+    kb = torch.randn(2, 2, 305, 128, device=device, dtype=torch.bfloat16).transpose(1, 2)
+    vb = torch.randn(2, 2, 305, 128, device=device, dtype=torch.bfloat16).transpose(1, 2)
+    out_b, lse_b = flash_attn_func(qb, kb, vb, causal=True, return_lse=True)
+    assert out_b.is_contiguous()
+    ref_b, lse_rb = eager_attention_reference(qb, kb, vb, causal=True, compute_dtype=torch.float32)
+    ref_b_lp, _ = eager_attention_reference(qb, kb, vb, causal=True, compute_dtype=torch.bfloat16)
+    assert_close_fa4(out_b, ref_b, ref_b_lp, dtype=torch.bfloat16)
+    assert lse_b is not None
+    assert_lse_close(lse_b, lse_rb, dtype=torch.bfloat16)
+
+    # Broadcasted K/V (stride_ks == 0) + NaN in sliced-off tail (V# OOB_SELECT=3 isolation).
+    q = torch.randn(2, 101, 8, 128, device=device, dtype=torch.bfloat16)
+    k_bcast = torch.randn(2, 1, 2, 128, device=device, dtype=torch.bfloat16).expand(2, 101, 2, 128)
+    v_bcast = torch.randn(2, 1, 2, 128, device=device, dtype=torch.bfloat16).expand(2, 101, 2, 128)
+    out_bc, lse_bc = flash_attn_func(q, k_bcast, v_bcast, causal=True, return_lse=True)
+    ref_bc, lse_rbc = eager_attention_reference(
+        q, k_bcast, v_bcast, causal=True, compute_dtype=torch.float32
+    )
+    ref_bc_lp, _ = eager_attention_reference(
+        q, k_bcast, v_bcast, causal=True, compute_dtype=torch.bfloat16
+    )
+    assert_close_fa4(out_bc, ref_bc, ref_bc_lp, dtype=torch.bfloat16)
+    assert lse_bc is not None
+    assert_lse_close(lse_bc, lse_rbc, dtype=torch.bfloat16)
+
+    big_k = torch.full((2, 256, 2, 128), float("nan"), device=device, dtype=torch.bfloat16)
+    big_v = torch.full((2, 256, 2, 128), float("nan"), device=device, dtype=torch.bfloat16)
+    big_k[:, :101] = torch.randn(2, 101, 2, 128, device=device, dtype=torch.bfloat16)
+    big_v[:, :101] = torch.randn(2, 101, 2, 128, device=device, dtype=torch.bfloat16)
+    k_s, v_s = big_k[:, :101], big_v[:, :101]
+    out_n, lse_n = flash_attn_func(q, k_s, v_s, causal=False, return_lse=True)
+    ref_n, lse_rn = eager_attention_reference(q, k_s, v_s, causal=False, compute_dtype=torch.float32)
+    ref_n_lp, _ = eager_attention_reference(q, k_s, v_s, causal=False, compute_dtype=torch.bfloat16)
+    assert_close_fa4(out_n, ref_n, ref_n_lp, dtype=torch.bfloat16)
+    assert lse_n is not None
+    assert_lse_close(lse_n, lse_rn, dtype=torch.bfloat16)
+
+
+@pytest.mark.fa4
+def test_fa4_fwd_zero_copy_and_dynamic_cache_reuse() -> None:
+    """Verify zero temporary HBM padding copies and single-compile reuse across dynamic shapes."""
+    from fa4_amd import FwdConfig, flash_attn_func
+    from fa4_amd.kernels.fwd_fa4_gfx1201 import get_cached_fa4_fwd_gfx1201
+
+    device = _require_gfx1201()
+    torch.manual_seed(88)
+
+    # Zero-copy peak memory check on unaligned sequence lengths.
+    q = torch.randn(2, 257, 8, 128, device=device, dtype=torch.bfloat16)
+    k = torch.randn(2, 305, 8, 128, device=device, dtype=torch.bfloat16)
+    v = torch.randn(2, 305, 8, 128, device=device, dtype=torch.bfloat16)
+    out_warm, _ = flash_attn_func(q, k, v, causal=False)
+    del out_warm
+    torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats(device)
+    before = torch.cuda.memory_allocated(device)
+    out, _ = flash_attn_func(q, k, v, causal=False)
+    torch.cuda.synchronize()
+    peak = torch.cuda.max_memory_allocated(device)
+    expected_out_bytes = out.numel() * out.element_size()
+    assert (peak - before) - expected_out_bytes <= 4096
+
+    # Dynamic shape/head/stride reuse: 1 cache miss across 3 distinct shapes.
+    get_cached_fa4_fwd_gfx1201.cache_clear()
+    cfg = FwdConfig(block_m=128, block_n=32)
+    for b, sq, sk, hq, hkv in [(2, 128, 128, 8, 2), (3, 77, 193, 8, 2), (1, 150, 90, 16, 4)]:
+        q_i = torch.randn(b, sq, hq, 128, device=device, dtype=torch.bfloat16)
+        k_i = torch.randn(b, sk, hkv, 128, device=device, dtype=torch.bfloat16)
+        v_i = torch.randn(b, sk, hkv, 128, device=device, dtype=torch.bfloat16)
+        out_i, _ = flash_attn_func(q_i, k_i, v_i, causal=True, pack_gqa=False, config=cfg)
+        ref_i, _ = eager_attention_reference(
+            q_i, k_i, v_i, causal=True, compute_dtype=torch.float32
+        )
+        ref_i_lp, _ = eager_attention_reference(
+            q_i, k_i, v_i, causal=True, compute_dtype=torch.bfloat16
+        )
+        assert_close_fa4(out_i, ref_i, ref_i_lp, dtype=torch.bfloat16)
+    ci = get_cached_fa4_fwd_gfx1201.cache_info()
+    assert ci.misses == 1 and ci.hits == 2
+
+
+@pytest.mark.fa4
+def test_fa4_fwd_input_validation_and_phase2_guards() -> None:
+    """Verify invalid arguments, autograd guard, 32-bit V# limit check, and Phase 2 NotImplementedErrors."""
+    from fa4_amd import FwdConfig, flash_attn_func
+
+    device = _require_gfx1201()
+    q = torch.randn(1, 64, 4, 128, device=device, dtype=torch.bfloat16)
+    k = torch.randn(1, 64, 4, 128, device=device, dtype=torch.bfloat16)
+    v = torch.randn(1, 64, 4, 128, device=device, dtype=torch.bfloat16)
+
+    for bad_scale in (0.0, -1.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="softmax_scale"):
+            flash_attn_func(q, k, v, softmax_scale=bad_scale)
+
+    for bad_cap in (-1.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="softcap"):
+            flash_attn_func(q, k, v, softcap=bad_cap)
+
+    with pytest.raises(ValueError, match="rescale_threshold"):
+        flash_attn_func(q, k, v, config=FwdConfig(rescale_threshold=-1.0))
+
+    with pytest.raises(ValueError, match="ex2_emu_freq"):
+        flash_attn_func(q, k, v, config=FwdConfig(ex2_emu_freq=-1))
+
+    with pytest.raises(TypeError, match="FwdConfig"):
+        flash_attn_func(q, k, v, config="invalid")
+
+    # Autograd guard when grad is enabled, allowed under torch.no_grad().
+    q_grad = q.clone().requires_grad_(True)
+    with pytest.raises(NotImplementedError, match="Phase 3"):
+        flash_attn_func(q_grad, k, v)
+    with torch.no_grad():
+        out_ng, _ = flash_attn_func(q_grad, k, v)
+        assert out_ng.shape == q_grad.shape
+
+    # 32-bit V# descriptor byte-span guard (> 2 GiB per (batch, kv_head) slice).
+    k_huge = torch.empty((1, 262145, 32, 128), dtype=torch.bfloat16, device=device)
+    try:
+        with pytest.raises(ValueError, match="32-bit V#"):
+            flash_attn_func(q, k_huge[:, :, :4], k_huge[:, :, :4])
+    finally:
+        del k_huge
+
+    # Phase 2 unimplemented kwargs must raise explicit NotImplementedError.
+    for kw in [
+        dict(qv=q),
+        dict(gather_kv_indices=torch.zeros(1, 64, 16, dtype=torch.int32, device=device)),
+        dict(num_splits=2),
+        dict(score_mod=lambda s, *a: s),
+        dict(mask_mod=lambda *a: True),
+        dict(aux_tensors=[q]),
+        dict(block_sparse_tensors=object()),
+        dict(scales=object()),
+    ]:
+        with pytest.raises(NotImplementedError):
+            flash_attn_func(q, k, v, **kw)
+
+
+@pytest.mark.fa4
+def test_fa4_fwd_thread_safe_dispatch() -> None:
+    """Verify concurrent threads compiling and dispatching the same cache key do not race."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from fa4_amd import FwdConfig, flash_attn_func
+    from fa4_amd.kernels.fwd_fa4_gfx1201 import get_cached_fa4_fwd_gfx1201
+
+    device = _require_gfx1201()
+    torch.manual_seed(89)
+    q = torch.randn(1, 96, 4, 128, device=device, dtype=torch.bfloat16)
+    k = torch.randn(1, 96, 4, 128, device=device, dtype=torch.bfloat16)
+    v = torch.randn(1, 96, 4, 128, device=device, dtype=torch.bfloat16)
+    cfg = FwdConfig(rescale_threshold=6.0)
+    get_cached_fa4_fwd_gfx1201.cache_clear()
+
+    def _worker(_: int) -> torch.Tensor:
+        out, _ = flash_attn_func(q, k, v, causal=True, config=cfg)
+        torch.cuda.synchronize(device)
+        return out
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        outs = list(pool.map(_worker, range(4)))
+    for o in outs[1:]:
+        assert torch.equal(outs[0], o)

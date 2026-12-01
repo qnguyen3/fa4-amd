@@ -35,6 +35,7 @@ DEFAULT_SHAPES: tuple[BenchShape, ...] = (
     BenchShape("llm-2k-d128", batch=2, seqlen_q=2048, seqlen_kv=2048, num_heads=32, num_heads_kv=32, head_dim=128),
     BenchShape("llm-4k-d128", batch=1, seqlen_q=4096, seqlen_kv=4096, num_heads=32, num_heads_kv=32, head_dim=128),
     BenchShape("llm-8k-d128", batch=1, seqlen_q=8192, seqlen_kv=8192, num_heads=16, num_heads_kv=16, head_dim=128),
+    BenchShape("dit-1.5k-d128", batch=1, seqlen_q=1536, seqlen_kv=1536, num_heads=24, num_heads_kv=24, head_dim=128),
     BenchShape("dit-4k-d128", batch=1, seqlen_q=4096, seqlen_kv=4096, num_heads=24, num_heads_kv=24, head_dim=128),
     BenchShape("dit-2k-d64", batch=1, seqlen_q=2048, seqlen_kv=2048, num_heads=38, num_heads_kv=38, head_dim=64),
 )
@@ -47,6 +48,9 @@ GQA_SHAPES: tuple[BenchShape, ...] = (
 
 # Flush buffer larger than R9700's 64 MB L3 Infinity Cache.
 _L3_FLUSH_BYTES = 128 * 1024 * 1024
+# RDNA 4 gfx1201 (R9700): 64 CUs (= 32 WGPs), 2 WMMA units/CU, 512 BF16/FP16 FLOPs/cycle/WMMA
+# at 2350 MHz base clock reported by rocminfo => 64 * 1024 * 2.35e9 = 154.01 TFLOP/s.
+_R9700_THEORETICAL_PEAK_TFLOPS = 64 * 1024 * 2.35e-3
 
 
 def attention_flops(shape: BenchShape, *, causal: bool) -> float:
@@ -76,31 +80,40 @@ def _sdpa_fp32_ref(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, causal: bo
     return out.transpose(1, 2).contiguous()
 
 
-def _time_fn(
-    fn: Callable[[], torch.Tensor],
+def _time_backends_interleaved(
+    fns: dict[str, Callable[[], torch.Tensor]],
     *,
     warmup: int,
     iters: int,
     flush_buf: torch.Tensor | None,
-) -> tuple[float, float]:
-    """Return (median_ms, min_ms) measured with GPU events."""
+) -> dict[str, tuple[float, float]]:
+    """Interleave GPU-event timing across backends to eliminate thermal clock drift bias."""
+    names = list(fns.keys())
     for _ in range(warmup):
-        fn()
+        for name in names:
+            fns[name]()
     torch.cuda.synchronize()
 
-    times_ms: list[float] = []
-    for _ in range(iters):
-        if flush_buf is not None:
-            flush_buf.zero_()
-        start = torch.cuda.Event(enable_timing=True)
-        end = torch.cuda.Event(enable_timing=True)
-        start.record()
-        fn()
-        end.record()
-        end.synchronize()
-        times_ms.append(start.elapsed_time(end))
+    times_by_name: dict[str, list[float]] = {name: [] for name in names}
+    for it in range(iters):
+        # Rotate order each iteration so no backend consistently runs first/last.
+        shift = it % len(names)
+        order = names[shift:] + names[:shift]
+        for name in order:
+            if flush_buf is not None:
+                flush_buf.zero_()
+            start = torch.cuda.Event(enable_timing=True)
+            end = torch.cuda.Event(enable_timing=True)
+            start.record()
+            fns[name]()
+            end.record()
+            end.synchronize()
+            times_by_name[name].append(start.elapsed_time(end))
 
-    return statistics.median(times_ms), min(times_ms)
+    return {
+        name: (statistics.median(ts), min(ts))
+        for name, ts in times_by_name.items()
+    }
 
 
 def _try_import_aiter_triton():
@@ -203,7 +216,18 @@ def main() -> None:
 
     device = torch.device("cuda", 0)
     props = torch.cuda.get_device_properties(device)
-    print(f"GPU: {props.name} | arch: {props.gcnArchName} | CUs: {props.multi_processor_count}")
+    arch_short = props.gcnArchName.lower().split(":")[0]
+    if not arch_short.startswith("gfx1201"):
+        raise RuntimeError(
+            f"bench_fwd.py expects gfx1201 (set HIP_VISIBLE_DEVICES=0), got {props.gcnArchName!r}"
+        )
+    # On RDNA 4 (gfx1201), HIP multi_processor_count reports WGPs (2 CUs per WGP).
+    wgps = props.multi_processor_count
+    cus = wgps * 2
+    print(
+        f"GPU: {props.name} | arch: {props.gcnArchName} | WGPs: {wgps} ({cus} CUs) "
+        f"| peak(2.35GHz): {_R9700_THEORETICAL_PEAK_TFLOPS:.1f} TFLOP/s"
+    )
 
     dtype = _dtype_from_str(args.dtype)
     all_shapes = DEFAULT_SHAPES + (GQA_SHAPES if args.include_gqa or args.shapes else ())
@@ -241,7 +265,7 @@ def main() -> None:
 
     header = (
         f"{'Shape':<14} {'Causal':<6} {'Backend':<18} {'Med (ms)':>9} {'Min (ms)':>9} "
-        f"{'TFLOP/s':>9} {'vs SDPA':>8} {'MaxErr':>10}"
+        f"{'TFLOP/s':>9} {'%Peak':>7} {'vs Base':>8} {'vs SDPA':>8} {'MaxErr':>10}"
     )
     print("\n" + header)
     print("-" * len(header))
@@ -259,7 +283,8 @@ def main() -> None:
             runners = _build_runners(q, k, v, causal=causal, requested=requested)
             flops = attention_flops(shape, causal=causal)
 
-            shape_results: dict[str, dict] = {}
+            valid_fns: dict[str, Callable[[], torch.Tensor]] = {}
+            max_errs: dict[str, float | None] = {}
             for name, (fn, layout) in runners.items():
                 try:
                     out = fn()
@@ -274,9 +299,21 @@ def main() -> None:
                 if ref_fp32 is not None:
                     out_bshd = out.transpose(1, 2).contiguous() if layout == "bhsd" else out
                     max_err = (out_bshd.float() - ref_fp32).abs().max().item()
+                valid_fns[name] = fn
+                max_errs[name] = max_err
 
-                med_ms, min_ms = _time_fn(fn, warmup=args.warmup, iters=args.iters, flush_buf=flush_buf)
+            timings = (
+                _time_backends_interleaved(
+                    valid_fns, warmup=args.warmup, iters=args.iters, flush_buf=flush_buf
+                )
+                if valid_fns
+                else {}
+            )
+
+            shape_results: dict[str, dict] = {}
+            for name, (med_ms, min_ms) in timings.items():
                 tflops = flops / (med_ms * 1e-3) / 1e12
+                pct_peak = 100.0 * tflops / _R9700_THEORETICAL_PEAK_TFLOPS
                 shape_results[name] = {
                     "shape": asdict(shape),
                     "dtype": args.dtype,
@@ -285,19 +322,24 @@ def main() -> None:
                     "median_ms": med_ms,
                     "min_ms": min_ms,
                     "tflops": tflops,
-                    "max_err": max_err,
+                    "pct_peak": pct_peak,
+                    "max_err": max_errs[name],
                 }
 
+            base_ms = shape_results.get("baseline_gfx1201", {}).get("median_ms")
             sdpa_ms = shape_results.get("torch_sdpa", {}).get("median_ms")
             for name, r in shape_results.items():
-                speedup_str = (
+                vs_base_str = (
+                    f"{base_ms / r['median_ms']:.2f}x" if base_ms is not None else "n/a"
+                )
+                vs_sdpa_str = (
                     f"{sdpa_ms / r['median_ms']:.2f}x" if sdpa_ms is not None else "n/a"
                 )
                 err_str = f"{r['max_err']:.5f}" if r["max_err"] is not None else "-"
                 print(
                     f"{shape.label:<14} {str(causal):<6} {name:<18} "
                     f"{r['median_ms']:9.3f} {r['min_ms']:9.3f} {r['tflops']:9.2f} "
-                    f"{speedup_str:>8} {err_str:>10}"
+                    f"{r['pct_peak']:6.1f}% {vs_base_str:>8} {vs_sdpa_str:>8} {err_str:>10}"
                 )
                 records.append(r)
 
@@ -310,7 +352,9 @@ def main() -> None:
                 {
                     "gpu": props.name,
                     "arch": props.gcnArchName,
-                    "cus": props.multi_processor_count,
+                    "wgps": wgps,
+                    "cus": cus,
+                    "theoretical_peak_tflops_base": _R9700_THEORETICAL_PEAK_TFLOPS,
                     "results": records,
                 },
                 f,
