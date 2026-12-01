@@ -1,0 +1,36 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.eggs/
+*.so
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Testing & tooling
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Read-only upstream reference clones (see ref/README.md for pinned commits)
+ref/flash-attention/
+ref/aiter/
+
+# Profiling / compiler artifacts
+*.hsaco
+*.mlir
+*.ll
+*.s
+rocprof_*/
+traces/
+
+# Local planning docs
+plans/

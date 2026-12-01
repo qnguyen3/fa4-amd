@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fa4-amd"
+version = "0.1.0"
+description = "Flash Attention 4 implementation for AMD RDNA 4 GPUs (starting with Radeon AI PRO R9700 / gfx1201)"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+# Install a ROCm-enabled PyTorch wheel matching your ROCm / gfx1201 runtime,
+# together with FlyDSL for kernel compilation.
+dependencies = [
+    "torch",
+    "flydsl",
+    "pytest",
+]
+
+[project.optional-dependencies]
+dev = [
+    "ruff",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
