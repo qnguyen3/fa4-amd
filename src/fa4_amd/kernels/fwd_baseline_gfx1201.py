@@ -840,3 +840,200 @@ def build_flash_attn_func_module(
 
     _launch.compile = _compile
     return _launch
+
+
+# ---------------------------------------------------------------------------
+# Standalone PyTorch runner (adapted from aiter's fmha_kernels.py, MIT)
+# ---------------------------------------------------------------------------
+
+_GFX1201_LDS_CAPACITY_BYTES = 65536
+
+
+def _pick_baseline_tiles(seq_len: int, head_dim: int, causal: bool) -> tuple[int, int]:
+    """Select tile sizes matching aiter's gfx1201 production heuristic."""
+    if causal:
+        return 128, 32
+    if head_dim <= 64:
+        return 128, 64
+    if seq_len < 2048:
+        return 128, 32
+    return 256, 64
+
+
+from functools import lru_cache as _lru_cache
+
+
+@_lru_cache(maxsize=64)
+def _get_baseline_kernel(
+    device_index: int,
+    num_heads: int,
+    head_dim: int,
+    causal: bool,
+    dtype_str: str,
+    waves_per_eu: int,
+    daz: bool,
+    block_m: int,
+    block_n: int,
+    softmax_scale: float | None,
+    tail_mask: bool,
+    cross_attn: bool,
+    lds_vec_width: int,
+):
+    del device_index  # intentionally participates in cache key
+    return build_flash_attn_func_module(
+        num_heads=num_heads,
+        head_dim=head_dim,
+        causal=causal,
+        dtype_str=dtype_str,
+        waves_per_eu=waves_per_eu,
+        daz=daz,
+        block_m=block_m,
+        block_n=block_n,
+        sm_scale=softmax_scale,
+        tail_mask=tail_mask,
+        cross_attn=cross_attn,
+        lds_vec_width=lds_vec_width,
+    )
+
+
+def run_baseline_fwd_gfx1201(
+    q,
+    k,
+    v,
+    *,
+    causal: bool = False,
+    softmax_scale: float | None = None,
+    waves_per_eu: int = 2,
+    daz: bool = True,
+    stream=None,
+    out=None,
+):
+    """Run the vendored gfx1201 BF16/F16 baseline kernel on BSHD tensors.
+
+    Args:
+        q: ``[batch, seqlen_q, num_heads, head_dim]`` CUDA/HIP tensor (bf16 or fp16).
+        k, v: ``[batch, seqlen_kv, num_heads, head_dim]`` CUDA/HIP tensors.
+        causal: Apply causal masking (requires ``seqlen_q == seqlen_kv``).
+        softmax_scale: Optional positive finite QK scale (default ``1 / sqrt(head_dim)``).
+        waves_per_eu: Occupancy hint forwarded to FlyDSL kernel attributes.
+        daz: Enable denormals-are-zero compile attributes.
+        stream: Optional ``torch.cuda.Stream``.
+        out: Optional preallocated output tensor matching ``q``.
+
+    Returns:
+        Output tensor of shape ``q.shape`` and dtype ``q.dtype``.
+    """
+    import torch
+    import torch.nn.functional as F
+
+    if not (q.is_cuda and k.is_cuda and v.is_cuda):
+        raise ValueError("run_baseline_fwd_gfx1201 requires CUDA/HIP tensors")
+    if not (q.device == k.device == v.device):
+        raise ValueError(f"q/k/v must be on the same device: {q.device}/{k.device}/{v.device}")
+
+    arch = torch.cuda.get_device_properties(q.device.index).gcnArchName
+    if not arch.lower().split(":")[0].startswith("gfx1201"):
+        raise ValueError(f"run_baseline_fwd_gfx1201 requires gfx1201, got {arch!r}")
+
+    if q.dim() != 4 or k.dim() != 4 or v.dim() != 4:
+        raise ValueError(f"expected 4D BSHD tensors, got {q.dim()}/{k.dim()}/{v.dim()}")
+    if k.shape != v.shape:
+        raise ValueError(f"k/v shapes must match, got {tuple(k.shape)}/{tuple(v.shape)}")
+    if not (q.dtype == k.dtype == v.dtype):
+        raise ValueError(f"q/k/v dtypes must match: {q.dtype}/{k.dtype}/{v.dtype}")
+    if q.shape[0] != k.shape[0] or q.shape[2:] != k.shape[2:]:
+        raise ValueError(
+            f"baseline kernel requires MHA with matching (B, H, D), got q={tuple(q.shape)} k={tuple(k.shape)}"
+        )
+
+    if q.dtype == torch.bfloat16:
+        dtype_str = "bf16"
+    elif q.dtype == torch.float16:
+        dtype_str = "f16"
+    else:
+        raise ValueError(f"baseline kernel only supports bf16/f16, got {q.dtype!r}")
+
+    batch, seq_len_real, num_heads, head_dim = q.shape
+    seq_len_kv_real = k.shape[1]
+    is_cross = seq_len_real != seq_len_kv_real
+    if causal and is_cross:
+        raise ValueError("baseline kernel does not support causal cross-attention")
+    if head_dim < 64 or head_dim % 32 != 0:
+        raise ValueError(f"baseline kernel requires head_dim >= 64 and % 32 == 0, got {head_dim}")
+
+    if softmax_scale is not None:
+        softmax_scale = float(softmax_scale)
+        if not host_math.isfinite(softmax_scale) or softmax_scale <= 0:
+            raise ValueError(f"softmax_scale must be positive finite, got {softmax_scale}")
+
+    block_m, block_n = _pick_baseline_tiles(seq_len_real, head_dim, causal)
+    lds_bytes = get_flash_attn_lds_bytes(head_dim, block_n)
+    if lds_bytes > _GFX1201_LDS_CAPACITY_BYTES and block_n != 32:
+        block_n = 32
+        lds_bytes = get_flash_attn_lds_bytes(head_dim, block_n)
+    if lds_bytes > _GFX1201_LDS_CAPACITY_BYTES:
+        raise ValueError(
+            f"head_dim={head_dim}, block_n={block_n} requires {lds_bytes}B LDS > {_GFX1201_LDS_CAPACITY_BYTES}B"
+        )
+
+    seq_len_pad = ((seq_len_real + block_m - 1) // block_m) * block_m
+    seq_len_kv_pad = (
+        seq_len_pad
+        if not is_cross
+        else ((seq_len_kv_real + block_n - 1) // block_n) * block_n
+    )
+    tail_mask = not causal and seq_len_kv_real % block_n != 0
+
+    def _pad_seq(t: torch.Tensor, pad: int) -> torch.Tensor:
+        t = t.contiguous()
+        return t if pad == 0 else F.pad(t, (0, 0, 0, 0, 0, pad))
+
+    lds_vec_width = (
+        16 if os.getenv("FLYDSL_FLASH_ATTN_FUNC_ENABLE_LDS_VEC16", "1") == "1" else 8
+    )
+
+    with torch.cuda.device(q.device.index):
+        launch_stream = (
+            stream if stream is not None else torch.cuda.current_stream(q.device)
+        )
+        with torch.cuda.stream(launch_stream):
+            q_p = _pad_seq(q, seq_len_pad - seq_len_real)
+            k_p = _pad_seq(k, seq_len_kv_pad - seq_len_kv_real)
+            v_p = _pad_seq(v, seq_len_kv_pad - seq_len_kv_real)
+            write_in_place = (
+                out is not None and seq_len_pad == seq_len_real and out.is_contiguous()
+            )
+            o_p = out if write_in_place else torch.empty_like(q_p)
+
+            exe = _get_baseline_kernel(
+                device_index=q.device.index,
+                num_heads=num_heads,
+                head_dim=head_dim,
+                causal=causal,
+                dtype_str=dtype_str,
+                waves_per_eu=waves_per_eu,
+                daz=daz,
+                block_m=block_m,
+                block_n=block_n,
+                softmax_scale=softmax_scale,
+                tail_mask=tail_mask,
+                cross_attn=is_cross,
+                lds_vec_width=lds_vec_width,
+            )
+            exe(
+                q_p,
+                k_p,
+                v_p,
+                o_p,
+                batch,
+                seq_len_pad,
+                seq_len_kv_real,
+                seq_len_kv_pad,
+                stream=fx.Stream(launch_stream.cuda_stream),
+            )
+
+            result = o_p[:, :seq_len_real, :, :] if seq_len_pad != seq_len_real else o_p
+            if out is not None and not write_in_place:
+                out.copy_(result)
+                return out
+            return result.contiguous() if out is None else result

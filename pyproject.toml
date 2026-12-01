@@ -14,6 +14,7 @@ requires-python = ">=3.10"
 dependencies = [
     "torch",
     "flydsl",
+    "numpy",
     "pytest",
 ]
 
@@ -28,3 +29,7 @@ where = ["src"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra"
+markers = [
+    "baseline: tests targeting the vendored aiter gfx1201 baseline kernel",
+    "fa4: tests targeting our custom fa4_amd kernel and interface",
+]
