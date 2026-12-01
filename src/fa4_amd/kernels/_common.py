@@ -258,6 +258,34 @@ def callable_accepts_n_args(fn, n: int) -> bool:
     return pos_count >= n
 
 
+def ensure_flydsl_unit_stride(t):
+    """Return ``(dlpack_tensor, logical_strides)`` compatible with FlyDSL auto-dynamic layout.
+
+    FlyDSL's dynamic-layout memref lowering requires ``t.dim() >= 1`` and at least one
+    axis with ``stride == 1``. Because our kernels extract only the raw base pointer via
+    ``as_global_ptr`` and apply ``logical_strides`` explicitly:
+      - Purely broadcast tensors (all logical strides == 0) are wrapped zero-copy as a
+        ``(1, ..., 1)`` unit-stride view preserving ``t.dim()`` and ``t.data_ptr()``.
+      - Tensors that already have a unit-stride axis are passed through zero-copy.
+      - Non-unit strided tensors (e.g. ``t[::2]``) are materialized via ``.contiguous()``
+        and their updated logical strides returned.
+    """
+    ndim = t.dim()
+    if ndim == 0:
+        return t.reshape(1), (0,)
+    logical_strides = tuple(int(t.stride(d)) if t.shape[d] > 1 else 0 for d in range(ndim))
+    if t.numel() == 0:
+        tc = t.contiguous()
+        return tc, tuple(int(tc.stride(d)) if tc.shape[d] > 1 else 0 for d in range(ndim))
+    if all(s == 0 for s in logical_strides):
+        ones = (1,) * ndim
+        return t.as_strided(ones, ones), logical_strides
+    if 1 in t.stride():
+        return t, logical_strides
+    tc = t.contiguous()
+    return tc, tuple(int(tc.stride(d)) if tc.shape[d] > 1 else 0 for d in range(ndim))
+
+
 def invoke_score_mod(
     score_mod,
     score,
@@ -270,7 +298,7 @@ def invoke_score_mod(
     aux_scalars,
 ):
     """Invoke a user ``score_mod`` supporting both 7-arg and 8-arg FA4 signatures."""
-    if aux_scalars is not None or callable_accepts_n_args(score_mod, 8):
+    if callable_accepts_n_args(score_mod, 8):
         return score_mod(
             score, b_idx, h_idx, q_idx, kv_idx, seqlen_info, aux_views, aux_scalars
         )
@@ -288,7 +316,7 @@ def invoke_mask_mod(
     aux_scalars,
 ):
     """Invoke a user ``mask_mod`` supporting both 6-arg and 7-arg FA4 signatures."""
-    if aux_scalars is not None or callable_accepts_n_args(mask_mod, 7):
+    if callable_accepts_n_args(mask_mod, 7):
         return mask_mod(
             b_idx, h_idx, q_idx, kv_idx, seqlen_info, aux_views, aux_scalars
         )

@@ -136,6 +136,13 @@ def create_block_sparse_tensors(
     import torch
 
     bm, bn = int(block_size[0]), int(block_size[1])
+    if bm <= 0 or bn <= 0:
+        raise ValueError(f"block_size entries must be positive, got {block_size}")
+    if batch_size < 0 or num_heads < 0 or seqlen_q < 0 or seqlen_kv < 0:
+        raise ValueError(
+            f"batch_size, num_heads, seqlen_q, seqlen_kv must be >= 0, "
+            f"got ({batch_size}, {num_heads}, {seqlen_q}, {seqlen_kv})"
+        )
     num_m = (seqlen_q + bm - 1) // bm
     num_n = (seqlen_kv + bn - 1) // bn
 
@@ -167,7 +174,7 @@ def create_block_sparse_tensors(
 
     def _pack_csr(flag: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         cnt = flag.sum(dim=-1, dtype=torch.int32)  # [B, H, num_m]
-        max_cnt = max(int(cnt.max().item()), 1)
+        max_cnt = max(int(cnt.max().item()), 1) if cnt.numel() > 0 else 1
         idx = torch.zeros((batch_size, num_heads, num_m, max_cnt), dtype=torch.int32, device=device)
         # Pack True column positions left into [B, H, num_m, max_cnt].
         pos = torch.cumsum(flag.to(torch.int64), dim=-1) - 1

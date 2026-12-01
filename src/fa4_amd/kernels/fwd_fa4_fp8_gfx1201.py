@@ -45,6 +45,7 @@ from ._common import (
     check_gfx1201_arch,
     choose_auto_num_splits,
     current_raw_stream,
+    ensure_flydsl_unit_stride,
     get_device_num_cus,
     get_dummy_f32,
     get_dummy_i32,
@@ -99,7 +100,6 @@ def pick_fa4_fp8_gfx1201_tiles(
     sparse_block_size: Optional[Tuple[int, int]] = None,
 ) -> Tuple[int, int, int]:
     """Return ``(block_m, block_n, waves_per_eu)`` tuned for gfx1201 FP8."""
-    del seqlen_kv
     d_qk_pad = _pad_hdim_fp8(head_dim)
     d_v_pad = _pad_hdim_fp8(head_dim if head_dim_v is None else head_dim_v)
 
@@ -109,6 +109,10 @@ def pick_fa4_fp8_gfx1201_tiles(
         bm = max_bm
         while bm > 16 and (sp_m % bm != 0):
             bm //= 2
+        if sp_m % bm != 0:
+            raise ValueError(
+                f"block_sparse_tensors block_size[0]={sp_m} must be a multiple of 16"
+            )
         bn = 64 if (sp_n % 64 == 0 and d_qk_pad + d_v_pad <= 320) else 32
         if sp_n % bn != 0:
             raise ValueError(
@@ -126,8 +130,11 @@ def pick_fa4_fp8_gfx1201_tiles(
     if split_kv and seqlen_q <= 16:
         return 64, 64, 2
 
-    # For D <= 64 FP8: BM=128, BN=64 gives 256 threads == 256 KV chunks (no guard, 1 batch/thread).
+    # For D <= 64 FP8: BN=128 gives higher arithmetic intensity on non-causal long-seq
+    # (17.9 KB LDS, 0 spills, 1.57x vs BF16); BN=64 stays optimal for causal/short seqs.
     if d_qk_pad <= 64 and d_v_pad <= 64:
+        if not causal and not split_kv and seqlen_kv >= 512:
+            return 128, 128, 2
         return 128, 64, 2
 
     # For D <= 128 FP8: BM=256, BN=64 gives 512 threads == 512 KV chunks (17.5 KB LDS, 1 batch/thread).
@@ -144,7 +151,7 @@ def _validate_and_prepare_scales(
     device,
     k_is_v: bool = False,
 ):
-    """Validate ``TensorwiseScales`` and return tensors + flags + (sb, sh) strides."""
+    """Validate ``TensorwiseScales`` and return 2D unit-stride tensors + flags + (sb, sh) strides."""
     import torch
 
     dummy_f32 = get_dummy_f32(device)
@@ -174,7 +181,10 @@ def _validate_and_prepare_scales(
             raise ValueError(f"{name} must be on device {device}, got {t.device}")
         if t.dtype != torch.float32:
             raise AssertionError(f"{name} dtype {t.dtype} != expected torch.float32")
+        # Always normalize to a 2D unit-stride tensor so FlyDSL's rank-specialized JIT cache
+        # and auto-dynamic layout lowering work for 0D, (1,), broadcast .expand(), and 2D scales.
         if t.dim() == 0 or (t.dim() == 1 and t.shape[0] == 1):
+            t_dl = t.reshape(1, 1)
             sb, sh = 0, 0
         elif t.dim() == 2:
             b_s, h_s = t.shape
@@ -182,14 +192,13 @@ def _validate_and_prepare_scales(
                 raise AssertionError(
                     f"{name} shape {tuple(t.shape)} != expected ({batch}, {num_heads_kv})"
                 )
-            sb = int(t.stride(0)) if b_s > 1 else 0
-            sh = int(t.stride(1)) if h_s > 1 else 0
+            t_dl, (sb, sh) = ensure_flydsl_unit_stride(t)
         else:
             raise AssertionError(
                 f"{name} shape {tuple(t.shape)} != expected ({batch}, {num_heads_kv})"
             )
         flags.append(True)
-        tensors.append(t)
+        tensors.append(t_dl)
         strides.extend([sb, sh])
 
     return tuple(flags), tuple(tensors), tuple(strides)
@@ -290,9 +299,20 @@ def build_fa4_fp8_fwd_gfx1201_module(
     if HAS_BLOCK_SPARSE:
         SPARSE_BM = sparse_block_m if sparse_block_m > 0 else BLOCK_M
         SPARSE_BN = sparse_block_n if sparse_block_n > 0 else BLOCK_N
-        assert SPARSE_BM >= BLOCK_M and SPARSE_BM % BLOCK_M == 0
-        assert SPARSE_BN >= BLOCK_N and SPARSE_BN % BLOCK_N == 0
-        Q_SUB_BLOCKS = SPARSE_BM // BLOCK_M
+        if PACK_GQA:
+            assert BLOCK_M % GROUP_SIZE == 0, (
+                f"pack_gqa with block_sparse requires block_m ({BLOCK_M}) divisible by group_size ({GROUP_SIZE})"
+            )
+            Q_TOKS_PER_TILE = BLOCK_M // GROUP_SIZE
+        else:
+            Q_TOKS_PER_TILE = BLOCK_M
+        assert SPARSE_BM >= Q_TOKS_PER_TILE and SPARSE_BM % Q_TOKS_PER_TILE == 0, (
+            f"sparse block_m ({SPARSE_BM}) must be a multiple of kernel Q tokens/tile ({Q_TOKS_PER_TILE})"
+        )
+        assert SPARSE_BN >= BLOCK_N and SPARSE_BN % BLOCK_N == 0, (
+            f"sparse block_n ({SPARSE_BN}) must be a multiple of kernel block_n ({BLOCK_N})"
+        )
+        Q_SUB_BLOCKS = SPARSE_BM // Q_TOKS_PER_TILE
         KV_SUB_BLOCKS = SPARSE_BN // BLOCK_N
     else:
         SPARSE_BM = BLOCK_M
@@ -1059,7 +1079,11 @@ def build_fa4_fp8_fwd_gfx1201_module(
 
             # Effective QK^T scale = sm_scale * q_descale * k_descale.
             eff_sm_scale = sm_scale * qk_descale
-            if const_expr(HAS_SOFTCAP):
+            if const_expr(HAS_SOFTCAP and HAS_SCORE_MOD):
+                # score_mod already receives s_raw * eff_sm_scale; do not double-scale in softcap.
+                pre_tanh_scale = (c_one_f / softcap_val) * fx.Float32(2.0 * LOG2E)
+                eff_scale_log2 = c_log2e
+            elif const_expr(HAS_SOFTCAP):
                 pre_tanh_scale = (eff_sm_scale / softcap_val) * fx.Float32(2.0 * LOG2E)
                 eff_scale_log2 = c_log2e
             elif const_expr(HAS_SCORE_MOD):
@@ -1258,7 +1282,10 @@ def build_fa4_fp8_fwd_gfx1201_module(
                             t = fx.exp2(c_zero_f - abs_x, fastmath="fast")
                             abs_th = (c_one_f - t) / (c_one_f + t)
                             th = (x_scaled >= c_zero_f).select(abs_th, c_zero_f - abs_th)
-                            s_capped.append(th * softcap_val)
+                            capped = th * softcap_val
+                            if const_expr(HAS_SCORE_MOD):
+                                capped = (s_raw[idx] < c_empty_thresh).select(c_neg_large, capped)
+                            s_capped.append(capped)
                         s_raw = s_capped
 
                     kv_end_i32 = kv_start_i32 + fx.Int32(BLOCK_N)
@@ -1682,7 +1709,8 @@ def build_fa4_fp8_fwd_gfx1201_module(
                         else:
                             lse_off = (
                                 lse_split_off
-                                + (batch_idx * num_heads_q_i64 + q_head_safe) * max_sq_i64
+                                + (batch_idx * num_heads_q_i64 + q_head_safe)
+                                * fx.Int64(total_q_tokens)
                                 + q_row_safe
                             )
                         fx.ptr_store(lse_val, lse_ptr + fx.Int64(lse_off))
@@ -2009,43 +2037,44 @@ def run_fa4_fp8_fwd_gfx1201(
     if has_cu_q:
         if q.dim() != 3:
             raise ValueError(f"with cu_seqlens_q, q must be 3D, got {q.dim()}D")
-        if not cu_seqlens_q.is_cuda or cu_seqlens_q.dtype != torch.int32 or cu_seqlens_q.dim() != 1:
-            raise ValueError("cu_seqlens_q must be a 1D int32 CUDA tensor")
+        if (
+            not cu_seqlens_q.is_cuda
+            or cu_seqlens_q.device != q.device
+            or cu_seqlens_q.dtype != torch.int32
+            or cu_seqlens_q.dim() != 1
+            or cu_seqlens_q.shape[0] < 1
+        ):
+            raise ValueError(
+                f"cu_seqlens_q must be a 1D int32 CUDA tensor of length >= 1 on {q.device}"
+            )
         cu_seqlens_q = cu_seqlens_q.contiguous()
         batch = int(cu_seqlens_q.shape[0] - 1)
         total_q, num_heads_q, head_dim_qk = q.shape
-        if max_seqlen_q is None:
-            if has_su_q:
-                max_seqlen_q = int(seqused_q.max().item()) if batch > 0 else 0
-            else:
-                max_seqlen_q = int((cu_seqlens_q[1:] - cu_seqlens_q[:-1]).max().item()) if batch > 0 else 0
-        else:
-            max_seqlen_q = int(max_seqlen_q)
     else:
         if q.dim() != 4:
             raise ValueError(f"expected 4D BSHD q tensor, got {q.dim()}D")
         batch, seqlen_q, num_heads_q, head_dim_qk = q.shape
         total_q = batch * seqlen_q
-        max_seqlen_q = seqlen_q if max_seqlen_q is None else int(max_seqlen_q)
 
     if has_cu_k:
         if k.dim() != 3 or v.dim() != 3:
             raise ValueError(f"with cu_seqlens_k, k/v must be 3D, got {k.dim()}D/{v.dim()}D")
-        if not cu_seqlens_k.is_cuda or cu_seqlens_k.dtype != torch.int32 or cu_seqlens_k.dim() != 1:
-            raise ValueError("cu_seqlens_k must be a 1D int32 CUDA tensor")
+        if (
+            not cu_seqlens_k.is_cuda
+            or cu_seqlens_k.device != q.device
+            or cu_seqlens_k.dtype != torch.int32
+            or cu_seqlens_k.dim() != 1
+            or cu_seqlens_k.shape[0] < 1
+        ):
+            raise ValueError(
+                f"cu_seqlens_k must be a 1D int32 CUDA tensor of length >= 1 on {q.device}"
+            )
         cu_seqlens_k = cu_seqlens_k.contiguous()
         batch_k = int(cu_seqlens_k.shape[0] - 1)
         total_k, num_heads_kv, head_dim_k = k.shape
         total_v, num_heads_v, head_dim_v = v.shape
         if total_k != total_v or num_heads_kv != num_heads_v:
             raise ValueError(f"k/v leading shapes must match: {tuple(k.shape)} vs {tuple(v.shape)}")
-        if max_seqlen_k is None:
-            if has_su_k:
-                max_seqlen_k = int(seqused_k.max().item()) if batch_k > 0 else 0
-            else:
-                max_seqlen_k = int((cu_seqlens_k[1:] - cu_seqlens_k[:-1]).max().item()) if batch_k > 0 else 0
-        else:
-            max_seqlen_k = int(max_seqlen_k)
     else:
         if k.dim() != 4 or v.dim() != 4:
             raise ValueError(f"expected 4D BSHD k/v tensors, got {k.dim()}D/{v.dim()}D")
@@ -2053,7 +2082,6 @@ def run_fa4_fp8_fwd_gfx1201(
         batch_v, seqlen_v, num_heads_v, head_dim_v = v.shape
         if (batch_k, seqlen_kv, num_heads_kv) != (batch_v, seqlen_v, num_heads_v):
             raise ValueError(f"k/v (B, Sk, Hkv) must match: {tuple(k.shape)} vs {tuple(v.shape)}")
-        max_seqlen_k = seqlen_kv if max_seqlen_k is None else int(max_seqlen_k)
 
     if batch != batch_k or head_dim_qk != head_dim_k:
         raise ValueError(
@@ -2073,13 +2101,60 @@ def run_fa4_fp8_fwd_gfx1201(
         )
 
     if has_su_q:
-        if not seqused_q.is_cuda or seqused_q.dtype != torch.int32 or seqused_q.shape != (batch,):
-            raise ValueError(f"seqused_q must be int32 CUDA tensor of shape ({batch},)")
+        if (
+            not seqused_q.is_cuda
+            or seqused_q.device != q.device
+            or seqused_q.dtype != torch.int32
+            or seqused_q.dim() != 1
+            or seqused_q.shape != (batch,)
+        ):
+            raise ValueError(f"seqused_q must be int32 CUDA tensor of shape ({batch},) on {q.device}")
         seqused_q = seqused_q.contiguous()
     if has_su_k:
-        if not seqused_k.is_cuda or seqused_k.dtype != torch.int32 or seqused_k.shape != (batch,):
-            raise ValueError(f"seqused_k must be int32 CUDA tensor of shape ({batch},)")
+        if (
+            not seqused_k.is_cuda
+            or seqused_k.device != q.device
+            or seqused_k.dtype != torch.int32
+            or seqused_k.dim() != 1
+            or seqused_k.shape != (batch,)
+        ):
+            raise ValueError(f"seqused_k must be int32 CUDA tensor of shape ({batch},) on {q.device}")
         seqused_k = seqused_k.contiguous()
+
+    if has_cu_q:
+        if max_seqlen_q is None:
+            if has_su_q:
+                max_seqlen_q = int(seqused_q.max().item()) if batch > 0 else 0
+            else:
+                max_seqlen_q = int((cu_seqlens_q[1:] - cu_seqlens_q[:-1]).max().item()) if batch > 0 else 0
+        else:
+            max_seqlen_q = int(max_seqlen_q)
+    else:
+        max_seqlen_q = seqlen_q if max_seqlen_q is None else int(max_seqlen_q)
+
+    if has_cu_k:
+        if max_seqlen_k is None:
+            if has_su_k:
+                max_seqlen_k = int(seqused_k.max().item()) if batch_k > 0 else 0
+            else:
+                max_seqlen_k = int((cu_seqlens_k[1:] - cu_seqlens_k[:-1]).max().item()) if batch_k > 0 else 0
+        else:
+            max_seqlen_k = int(max_seqlen_k)
+    else:
+        max_seqlen_k = seqlen_kv if max_seqlen_k is None else int(max_seqlen_k)
+
+    if max_seqlen_q < 0 or max_seqlen_k < 0:
+        raise ValueError(
+            f"max_seqlen_q ({max_seqlen_q}) and max_seqlen_k ({max_seqlen_k}) must be >= 0"
+        )
+    if not has_cu_q and max_seqlen_q > q.shape[1]:
+        raise ValueError(
+            f"max_seqlen_q ({max_seqlen_q}) exceeds 4D q.shape[1] ({q.shape[1]})"
+        )
+    if not has_cu_k and max_seqlen_k > k.shape[1]:
+        raise ValueError(
+            f"max_seqlen_k ({max_seqlen_k}) exceeds 4D k.shape[1] ({k.shape[1]})"
+        )
 
     if not (has_cu_q or has_cu_k or has_su_q or has_su_k):
         if batch == 0 or max_seqlen_q == 0 or max_seqlen_k == 0 or num_heads_q == 0:
@@ -2097,6 +2172,8 @@ def run_fa4_fp8_fwd_gfx1201(
     )
 
     if out is not None:
+        if out_dtype is not None and out.dtype != out_dtype:
+            raise ValueError(f"out dtype {out.dtype} != requested out_dtype {out_dtype}")
         target_out_dtype = out.dtype
     elif out_dtype is not None:
         target_out_dtype = out_dtype
@@ -2113,6 +2190,10 @@ def run_fa4_fp8_fwd_gfx1201(
     out_shape = (total_q, num_heads_q, head_dim_v) if has_cu_q else (batch, q.shape[1], num_heads_q, head_dim_v)
     lse_shape = (num_heads_q, total_q) if has_cu_q else (batch, num_heads_q, q.shape[1])
 
+    if out is not None:
+        if tuple(out.shape) != out_shape or out.dtype != target_out_dtype or out.device != q.device:
+            raise ValueError(f"out must match ({out_shape}, {target_out_dtype}, {q.device})")
+
     if batch == 0 or total_q == 0 or max_seqlen_q == 0:
         out_empty = (
             torch.zeros(out_shape, dtype=target_out_dtype, device=q.device)
@@ -2126,8 +2207,11 @@ def run_fa4_fp8_fwd_gfx1201(
         )
         return out_empty, lse_empty
 
-    # Ensure 4-byte-aligned strides and unit innermost stride so packed i32 loads work zero-copy.
+    # Ensure 4-byte-aligned pointer & strides and unit innermost stride so packed i32 loads work cleanly.
     def _ensure_fp8_aligned(t):
+        if t.data_ptr() % 4 != 0:
+            # .contiguous() is a no-op if strides are already contiguous; clone forces aligned allocation.
+            return t.clone(memory_format=torch.contiguous_format)
         if t.stride(-1) != 1 or any(s % 4 != 0 for s in t.stride()[:-1]):
             return t.contiguous()
         return t
@@ -2278,6 +2362,17 @@ def run_fa4_fp8_fwd_gfx1201(
             and (bm % group_size == 0)
             and (sp_bm % (bm // group_size) == 0)
         )
+    if has_bs:
+        q_toks_per_tile = (bm // group_size) if use_pack_gqa else bm
+        if sp_bm < q_toks_per_tile or sp_bm % q_toks_per_tile != 0:
+            raise ValueError(
+                f"block_sparse_tensors block_size[0]={sp_bm} must be a multiple of "
+                f"kernel Q tokens/tile ({q_toks_per_tile})"
+            )
+        if sp_bn < bn or sp_bn % bn != 0:
+            raise ValueError(
+                f"block_sparse_tensors block_size[1]={sp_bn} must be a multiple of kernel block_n ({bn})"
+            )
 
     if num_splits_req == 0:
         eff_num_splits = choose_auto_num_splits(
@@ -2397,6 +2492,7 @@ def run_fa4_fp8_fwd_gfx1201(
         sparse_block_n=sp_bn,
         sparse_uses_kv_head=sp_uses_kv_head,
     )
+    lse_head_stride = total_q if has_cu_q else q.shape[1]
     exe(
         q_u8,
         k_u8,
@@ -2427,7 +2523,7 @@ def run_fa4_fp8_fwd_gfx1201(
         num_heads_kv,
         max_seqlen_q,
         max_seqlen_k,
-        total_q,
+        lse_head_stride,
         eff_num_splits,
         stride_qb_i32,
         stride_qs_i32,

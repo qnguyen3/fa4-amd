@@ -185,10 +185,13 @@ def flash_attn_func(
         window_size: ``(left, right)`` sliding window bounds (``None`` or ``-1`` = unbounded).
         learnable_sink: Optional per-query-head natural-log sink logit ``(num_heads,)``.
         softcap: Optional logit softcap ``softcap * tanh(score / softcap)`` (0.0 disables).
+            When combined with ``score_mod``, softcap is applied after ``score_mod`` without
+            re-applying ``softmax_scale`` and preserves masked entries.
         num_splits: Split-KV partition count (``1`` = no split, ``0`` = auto heuristic, ``>1`` = fixed).
         pack_gqa: Optional GQA query-head packing toggle (``None`` uses heuristic).
         score_mod: Optional FlyDSL-traced score modification callable.
-        mask_mod: Optional FlyDSL-traced boolean mask callable.
+        mask_mod: Optional FlyDSL-traced boolean mask callable. When combined with ``causal``
+            or ``window_size``, both masks are intersected (logical AND).
         aux_tensors: Optional list of auxiliary device tensors passed to ``score_mod``/``mask_mod``.
         aux_scalars: Optional tuple of runtime scalars passed to ``score_mod``/``mask_mod``.
         block_sparse_tensors: Optional :class:`BlockSparseTensorsTorch` CSR block sparsity metadata.
@@ -346,6 +349,15 @@ def flash_attn_combine(
     return_lse: bool = True,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
     """Combine Split-KV partial outputs and LSEs matching ``flash_attn.cute.flash_attn_combine``."""
+    import torch
+
+    if torch.is_grad_enabled() and any(
+        t is not None and t.requires_grad for t in (out_partial, lse_partial)
+    ):
+        raise NotImplementedError(
+            "Autograd / backward pass is planned for Phase 3; wrap inference calls in torch.no_grad()"
+        )
+
     from .kernels.fwd_combine_gfx1201 import run_fa4_combine_gfx1201
 
     return run_fa4_combine_gfx1201(

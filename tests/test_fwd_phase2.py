@@ -945,3 +945,355 @@ def test_phase2_adversarial_edge_cases() -> None:
         assert_close_fa4(out256[s0:s1][None], r256, r256_lp, dtype=dtype)
         assert_lse_close(lse256[:, s0:s1][None], lr256, dtype=dtype)
 
+
+@pytest.mark.fa4
+def test_phase2_review_score_mod_softcap_and_4d_max_seqlen_lse() -> None:
+    """Regression: score_mod + softcap single-scaling & -inf preservation, plus 4D max_seqlen_q < Sq LSE."""
+    import flydsl.expr as fx
+
+    from fa4_amd import flash_attn_func, flash_attn_varlen_func
+
+    device = _require_gfx1201()
+    torch.manual_seed(701)
+
+    # (1) BF16 & FP8 score_mod (including -inf causal mask) combined with softcap > 0
+    q = torch.randn(1, 64, 4, 64, device=device, dtype=torch.bfloat16)
+    k = torch.randn(1, 64, 4, 64, device=device, dtype=torch.bfloat16)
+    v = torch.randn(1, 64, 4, 64, device=device, dtype=torch.bfloat16)
+
+    def bias_and_causal_sm(score, b, h, qi, ki, si, aux):
+        return (qi >= ki).select(score + fx.Float32(0.5), fx.Float32(float("-inf")))
+
+    out_bf, lse_bf = flash_attn_func(q, k, v, softcap=10.0, score_mod=bias_and_causal_sm, return_lse=True)
+    qf, kf, vf = q.float().transpose(1, 2), k.float().transpose(1, 2), v.float().transpose(1, 2)
+    qi = torch.arange(64, device=device)[:, None]
+    ki = torch.arange(64, device=device)[None, :]
+    s_ref = torch.matmul(qf, kf.transpose(-2, -1)) / math.sqrt(64) + 0.5
+    s_ref = 10.0 * torch.tanh(s_ref / 10.0)
+    s_ref = s_ref.masked_fill((qi < ki)[None, None], float("-inf"))
+    ref_bf = torch.matmul(torch.softmax(s_ref, dim=-1), vf).transpose(1, 2).contiguous()
+    assert_close_fa4(out_bf, ref_bf, ref_bf.to(torch.bfloat16), dtype=torch.bfloat16, min_atol=1.5e-2)
+    assert lse_bf is not None
+    assert_lse_close(lse_bf, torch.logsumexp(s_ref, dim=-1), dtype=torch.bfloat16)
+
+    q8 = (q.float() * 0.5).to(torch.float8_e4m3fn)
+    k8 = (k.float() * 0.5).to(torch.float8_e4m3fn)
+    v8 = (v.float() * 0.5).to(torch.float8_e4m3fn)
+    out_fp8, _ = flash_attn_func(q8, k8, v8, softcap=10.0, score_mod=bias_and_causal_sm, return_lse=True)
+    s_ref8 = torch.matmul(q8.float().transpose(1, 2), k8.float().transpose(1, 2).transpose(-2, -1)) / math.sqrt(64) + 0.5
+    s_ref8 = (10.0 * torch.tanh(s_ref8 / 10.0)).masked_fill((qi < ki)[None, None], float("-inf"))
+    ref_fp8 = torch.matmul(torch.softmax(s_ref8, dim=-1), v8.float().transpose(1, 2)).transpose(1, 2).contiguous()
+    _assert_fp8_close(out_fp8, ref_fp8, min_cosine=0.999)
+
+    # (2) 4D padded seqused_q + explicit max_seqlen_q < q.shape[1] (unsplit & Split-KV, BF16 & FP8)
+    q4 = torch.randn(2, 64, 4, 64, device=device, dtype=torch.bfloat16)
+    k4 = torch.randn(2, 128, 4, 64, device=device, dtype=torch.bfloat16)
+    v4 = torch.randn(2, 128, 4, 64, device=device, dtype=torch.bfloat16)
+    su_q = torch.tensor([20, 30], dtype=torch.int32, device=device)
+
+    for ns in (1, 2):
+        o4, l4 = flash_attn_varlen_func(
+            q4, k4, v4, seqused_q=su_q, max_seqlen_q=30, num_splits=ns, return_lse=True
+        )
+        assert l4 is not None and l4.shape == (2, 4, 64)
+        for bi, sq_i in enumerate((20, 30)):
+            r_i, lr_i = eager_attention_reference(q4[bi : bi + 1, :sq_i], k4[bi : bi + 1], v4[bi : bi + 1])
+            rlp_i, _ = eager_attention_reference(
+                q4[bi : bi + 1, :sq_i], k4[bi : bi + 1], v4[bi : bi + 1], compute_dtype=torch.bfloat16
+            )
+            assert_close_fa4(o4[bi : bi + 1, :sq_i], r_i, rlp_i, dtype=torch.bfloat16)
+            assert_lse_close(l4[bi : bi + 1, :, :sq_i], lr_i, dtype=torch.bfloat16)
+
+    q4_8 = (q4.float() * 0.5).to(torch.float8_e4m3fn)
+    k4_8 = (k4.float() * 0.5).to(torch.float8_e4m3fn)
+    v4_8 = (v4.float() * 0.5).to(torch.float8_e4m3fn)
+    o4_8, l4_8 = flash_attn_varlen_func(
+        q4_8, k4_8, v4_8, seqused_q=su_q, max_seqlen_q=30, num_splits=2, return_lse=True
+    )
+    assert l4_8 is not None and l4_8.shape == (2, 4, 64)
+    for bi, sq_i in enumerate((20, 30)):
+        r_i, lr_i = _eager_asym_reference(
+            q4_8[bi : bi + 1, :sq_i].float(), k4_8[bi : bi + 1].float(), v4_8[bi : bi + 1].float()
+        )
+        _assert_fp8_close(o4_8[bi : bi + 1, :sq_i], r_i, min_cosine=0.999)
+        assert (l4_8[bi : bi + 1, :, :sq_i] - lr_i).abs().max().item() < 0.05
+
+
+@pytest.mark.fa4
+def test_phase2_review_block_sparse_and_aux_regressions() -> None:
+    """Regression: block_sparse bounds/head validation, pack_gqa sp_bm < bm, 7-arg+aux_scalars, broadcast aux."""
+    import flydsl.expr as fx
+
+    from fa4_amd import (
+        BlockSparseTensorsTorch,
+        FwdConfig,
+        create_block_sparse_tensors,
+        flash_attn_func,
+    )
+
+    device = _require_gfx1201()
+    torch.manual_seed(702)
+    dtype = torch.bfloat16
+
+    # (1) block_size=None with non-128/64 sp_num_m must raise ValueError (not GPU memory fault!)
+    q512 = torch.randn(1, 512, 4, 64, device=device, dtype=dtype)
+    k512 = torch.randn(1, 512, 4, 64, device=device, dtype=dtype)
+    v512 = torch.randn(1, 512, 4, 64, device=device, dtype=dtype)
+    bs256 = create_block_sparse_tensors(
+        lambda bi, hi, qi, ki: qi >= ki, 1, 1, 512, 512, block_size=(256, 32), device=device
+    )
+    with pytest.raises(ValueError, match="Cannot infer block_sparse_tensors.block_size"):
+        flash_attn_func(q512, k512, v512, block_sparse_tensors=bs256._replace(block_size=None))
+
+    # (2) Flattened varlen cu_total_m_blocks / cu_block_idx_offsets must raise NotImplementedError
+    with pytest.raises(NotImplementedError, match="cu_total_m_blocks"):
+        flash_attn_func(
+            q512,
+            k512,
+            v512,
+            block_sparse_tensors=bs256._replace(
+                cu_total_m_blocks=torch.tensor([0, 2], dtype=torch.int32, device=device)
+            ),
+        )
+
+    # (3) Mismatched head dims: mc(H=1) + fc(H=H_q) must index fc by q_head_block accurately
+    q = torch.randn(1, 128, 4, 64, device=device, dtype=dtype)
+    k = torch.randn(1, 128, 2, 64, device=device, dtype=dtype)
+    v = torch.randn(1, 128, 2, 64, device=device, dtype=dtype)
+    bs_mix = BlockSparseTensorsTorch(
+        mask_block_cnt=torch.zeros((1, 1, 1), dtype=torch.int32, device=device).expand(1, 1, 1),
+        mask_block_idx=torch.zeros((1, 1, 1, 1), dtype=torch.int32, device=device),
+        full_block_cnt=torch.tensor([[[4], [1], [2], [3]]], dtype=torch.int32, device=device),
+        full_block_idx=torch.tensor(
+            [[[[0, 1, 2, 3]], [[0, 0, 0, 0]], [[0, 1, 0, 0]], [[0, 1, 2, 0]]]],
+            dtype=torch.int32,
+            device=device,
+        ),
+        block_size=(128, 32),
+    )
+    out_mix, _ = flash_attn_func(q, k, v, block_sparse_tensors=bs_mix)
+    for h_i, n_blks in enumerate((4, 1, 2, 3)):
+        kvh = h_i // 2
+        ref_h, _ = eager_attention_reference(
+            q[:, :, h_i : h_i + 1], k[:, : n_blks * 32, kvh : kvh + 1], v[:, : n_blks * 32, kvh : kvh + 1]
+        )
+        ref_h_lp, _ = eager_attention_reference(
+            q[:, :, h_i : h_i + 1],
+            k[:, : n_blks * 32, kvh : kvh + 1],
+            v[:, : n_blks * 32, kvh : kvh + 1],
+            compute_dtype=dtype,
+        )
+        assert_close_fa4(out_mix[:, :, h_i : h_i + 1], ref_h, ref_h_lp, dtype=dtype)
+
+    # Incompatible H_q (4) + H_kv (2) across mc and fc must raise ValueError
+    bs_bad_h = bs_mix._replace(
+        mask_block_cnt=torch.zeros((1, 2, 1), dtype=torch.int32, device=device),
+        mask_block_idx=torch.zeros((1, 2, 1, 1), dtype=torch.int32, device=device),
+    )
+    with pytest.raises(ValueError, match="cannot mix H_q"):
+        flash_attn_func(q, k, v, block_sparse_tensors=bs_bad_h)
+
+    # (4) pack_gqa=True + block_sparse with sp_bm=64 < block_m=128 (group_size=4 -> 32 tok/tile)
+    qg = torch.randn(1, 128, 8, 64, device=device, dtype=dtype)
+    kg = torch.randn(1, 128, 2, 64, device=device, dtype=dtype)
+    vg = torch.randn(1, 128, 2, 64, device=device, dtype=dtype)
+    bs64 = create_block_sparse_tensors(
+        lambda bi, hi, qi, ki: qi >= ki, 1, 1, 128, 128, block_size=(64, 32), device=device
+    )
+
+    def mm_causal(b, h, qi, ki, si, aux):
+        return qi >= ki
+
+    out_pg, _ = flash_attn_func(
+        qg, kg, vg, mask_mod=mm_causal, block_sparse_tensors=bs64,
+        pack_gqa=True, config=FwdConfig(block_m=128),
+    )
+    ref_pg, _ = eager_attention_reference(qg, kg, vg, causal=True)
+    ref_pg_lp, _ = eager_attention_reference(qg, kg, vg, causal=True, compute_dtype=dtype)
+    assert_close_fa4(out_pg, ref_pg, ref_pg_lp, dtype=dtype)
+
+    out_pg8, _ = flash_attn_func(
+        (qg.float() * 0.5).to(torch.float8_e4m3fn),
+        (kg.float() * 0.5).to(torch.float8_e4m3fn),
+        (vg.float() * 0.5).to(torch.float8_e4m3fn),
+        mask_mod=mm_causal,
+        block_sparse_tensors=bs64,
+        pack_gqa=True,
+        config=FwdConfig(block_m=128),
+    )
+    ref_pg8, _ = _eager_asym_reference(
+        (qg.float() * 0.5).to(torch.float8_e4m3fn).float(),
+        (kg.float() * 0.5).to(torch.float8_e4m3fn).float(),
+        (vg.float() * 0.5).to(torch.float8_e4m3fn).float(),
+        causal=True,
+    )
+    _assert_fp8_close(out_pg8, ref_pg8, min_cosine=0.999)
+
+    # (5) 7-arg score_mod + 7-arg mask_mod with aux_scalars + broadcast/strided/bool aux_tensors
+    aux_bcast = torch.tensor([0.2], device=device, dtype=torch.float32).expand(4)
+    aux_strided = torch.linspace(-0.3, 0.3, 8, device=device, dtype=torch.float32)[::2]
+    aux_bool = (
+        torch.arange(128, device=device)[:, None] >= torch.arange(128, device=device)[None, :]
+    ).contiguous()
+
+    def sm7(score, b, h, qi, ki, si, aux):
+        return score + aux[0][h] + aux[1][h]
+
+    def mm7(b, h, qi, ki, si, aux, scalars):
+        return aux[2][qi, ki] & (ki < scalars[0])
+
+    out_combo, _ = flash_attn_func(
+        q, k, v, score_mod=sm7, mask_mod=mm7,
+        aux_tensors=[aux_bcast, aux_strided, aux_bool], aux_scalars=(96,),
+    )
+    qf = q.float().transpose(1, 2)
+    kf = k.float().transpose(1, 2).repeat_interleave(2, dim=1)
+    vf = v.float().transpose(1, 2).repeat_interleave(2, dim=1)
+    sc_c = torch.matmul(qf, kf.transpose(-2, -1)) / math.sqrt(64) + (aux_bcast + aux_strided).view(1, 4, 1, 1)
+    kp_c = aux_bool & (torch.arange(128, device=device)[None, :] < 96)
+    sc_c = sc_c.masked_fill(~kp_c[None, None], float("-inf"))
+    ref_c = torch.matmul(torch.softmax(sc_c, dim=-1), vf).transpose(1, 2).contiguous()
+    assert_close_fa4(out_combo, ref_c, ref_c.to(dtype), dtype=dtype, min_atol=1.5e-2)
+
+    # (6) create_block_sparse_tensors with zero sequence length must not crash
+    bs_empty = create_block_sparse_tensors(lambda bi, hi, qi, ki: qi >= ki, 1, 1, 0, 0, device=device)
+    assert bs_empty.mask_block_cnt.shape == (1, 1, 0)
+
+
+@pytest.mark.fa4
+def test_phase2_review_fp8_scales_combine_cache_and_validation() -> None:
+    """Regression: FP8 0D/broadcast/rank-switch scales, combine 5D->4D cache, validation & autograd guards."""
+    from fa4_amd import (
+        TensorwiseScales,
+        flash_attn_combine,
+        flash_attn_func,
+        flash_attn_varlen_func,
+    )
+    from fa4_amd.kernels.fwd_fa4_fp8_gfx1201 import run_fa4_fp8_fwd_gfx1201
+    from fa4_amd.kernels.fwd_fa4_gfx1201 import run_fa4_fwd_gfx1201
+
+    device = _require_gfx1201()
+    torch.manual_seed(703)
+
+    # (1) FP8 TensorwiseScales: 2D -> 1D (1,) -> 0D scalar -> .expand(B, Hkv) -> strided [::2, ::2]
+    b, s, hq, hkv, d = 2, 64, 4, 2, 64
+    q8 = (torch.randn(b, s, hq, d, device=device) * 0.5).to(torch.float8_e4m3fn)
+    k8 = (torch.randn(b, s, hkv, d, device=device) * 0.5).to(torch.float8_e4m3fn)
+    v8 = (torch.randn(b, s, hkv, d, device=device) * 0.5).to(torch.float8_e4m3fn)
+
+    s2d = torch.tensor([[0.04, 0.05], [0.06, 0.07]], device=device, dtype=torch.float32)
+    s1d = torch.tensor([0.05], device=device, dtype=torch.float32)
+    s0d = torch.tensor(0.05, device=device, dtype=torch.float32)
+    sexp = s0d.expand(b, hkv)
+    sstr = torch.tensor(
+        [[0.04, 0.0, 0.05, 0.0], [0.0, 0.0, 0.0, 0.0], [0.06, 0.0, 0.07, 0.0]],
+        device=device,
+        dtype=torch.float32,
+    )[::2, ::2]
+
+    for sc_t in (s2d, s1d, s0d, sexp, sstr):
+        out8, _ = flash_attn_func(q8, k8, v8, scales=TensorwiseScales(sc_t, sc_t, sc_t), causal=True)
+        ref8, _ = _eager_asym_reference(
+            _dequant_fp8(q8, sc_t, hkv),
+            _dequant_fp8(k8, sc_t, hkv),
+            _dequant_fp8(v8, sc_t, hkv),
+            causal=True,
+        )
+        _assert_fp8_close(out8, ref8, min_cosine=0.999)
+
+    # Misaligned FP8 slice (data_ptr % 4 == 1) must match contiguous copy bit-for-bit
+    n = b * s * hq * d
+    raw_q = (torch.randn(n + 16, device=device) * 0.5).to(torch.float8_e4m3fn)
+    q8_unaligned = raw_q[1 : 1 + n].view(b, s, hq, d)
+    assert q8_unaligned.data_ptr() % 4 == 1
+    out_ua, _ = flash_attn_func(q8_unaligned, k8, v8, causal=True)
+    out_al, _ = flash_attn_func(q8_unaligned.clone(), k8, v8, causal=True)
+    assert torch.equal(out_ua, out_al)
+    ref_ua, _ = _eager_asym_reference(q8_unaligned.float(), k8.float(), v8.float(), causal=True)
+    assert F.cosine_similarity(out_ua.float().reshape(1, -1), ref_ua.reshape(1, -1)).item() >= 0.9995
+
+    # (2) flash_attn_combine: 5D dense -> 4D varlen cache separation, strided lse_partial, validation, autograd
+    op5 = torch.randn(3, 1, 6, 4, 64, device=device, dtype=torch.float32)
+    lp5 = torch.randn(3, 1, 6, 4, device=device, dtype=torch.float32)
+    o5, _ = flash_attn_combine(op5, lp5, out_dtype=torch.float32)
+    assert o5.shape == (1, 6, 4, 64)
+
+    op4 = torch.randn(3, 6, 4, 64, device=device, dtype=torch.float32)
+    lp4_strided = torch.randn(3, 6, 8, device=device, dtype=torch.float32)[:, :, ::2]
+    assert 1 not in lp4_strided.stride()
+    o4, l4 = flash_attn_combine(op4, lp4_strided, out_dtype=torch.float32, return_lse=True)
+    w4 = torch.softmax(lp4_strided, dim=0)
+    ref4 = (w4.unsqueeze(-1) * op4).sum(dim=0)
+    assert (o4 - ref4).abs().max().item() < 1e-4
+    assert l4 is not None and l4.shape == (6, 4)
+
+    # Wrong out shape must raise ValueError (not GPU buffer overflow!)
+    with pytest.raises(ValueError, match="out shape"):
+        flash_attn_combine(op5, lp5, out=torch.empty(1, 6, 4, 32, device=device, dtype=torch.float32))
+    # Explicit lse_layout mismatch must raise ValueError
+    with pytest.raises(ValueError, match="does not match"):
+        from fa4_amd.kernels.fwd_combine_gfx1201 import run_fa4_combine_gfx1201
+
+        run_fa4_combine_gfx1201(op5, lp5, lse_layout="bhq")
+    # Autograd guard on flash_attn_combine
+    op_grad = op5.clone().requires_grad_(True)
+    with pytest.raises(NotImplementedError, match="Phase 3"):
+        flash_attn_combine(op_grad, lp5)
+    with torch.no_grad():
+        flash_attn_combine(op_grad, lp5)
+
+    # (3) Varlen & early-return validation guards (BF16 & FP8)
+    q_bf = torch.randn(2, 32, 4, 64, device=device, dtype=torch.bfloat16)
+    k_bf = torch.randn(2, 32, 2, 64, device=device, dtype=torch.bfloat16)
+    v_bf = torch.randn(2, 32, 2, 64, device=device, dtype=torch.bfloat16)
+    empty_cu = torch.empty((0,), dtype=torch.int32, device=device)
+    with pytest.raises(ValueError, match="length >= 1"):
+        flash_attn_varlen_func(
+            torch.empty((0, 4, 64), device=device, dtype=torch.bfloat16),
+            torch.empty((0, 2, 64), device=device, dtype=torch.bfloat16),
+            torch.empty((0, 2, 64), device=device, dtype=torch.bfloat16),
+            cu_seqlens_q=empty_cu,
+            cu_seqlens_k=empty_cu,
+        )
+    with pytest.raises(ValueError, match="exceeds 4D q.shape"):
+        flash_attn_varlen_func(q_bf, k_bf, v_bf, max_seqlen_q=64)
+    with pytest.raises(ValueError, match="exceeds 4D k.shape"):
+        flash_attn_varlen_func(q8, k8, v8, max_seqlen_k=128)
+
+    # Wrong out shape must still raise ValueError even when total_q == 0
+    cu0 = torch.zeros(2, dtype=torch.int32, device=device)
+    with pytest.raises(ValueError, match="out must match"):
+        run_fa4_fwd_gfx1201(
+            torch.empty((0, 4, 64), device=device, dtype=torch.bfloat16),
+            torch.empty((0, 2, 64), device=device, dtype=torch.bfloat16),
+            torch.empty((0, 2, 64), device=device, dtype=torch.bfloat16),
+            cu_seqlens_q=cu0,
+            cu_seqlens_k=cu0,
+            out=torch.empty((0, 4, 32), device=device, dtype=torch.bfloat16),
+        )
+    with pytest.raises(ValueError, match="out must match"):
+        run_fa4_fp8_fwd_gfx1201(
+            torch.empty((0, 4, 64), device=device, dtype=torch.float8_e4m3fn),
+            torch.empty((0, 2, 64), device=device, dtype=torch.float8_e4m3fn),
+            torch.empty((0, 2, 64), device=device, dtype=torch.float8_e4m3fn),
+            cu_seqlens_q=cu0,
+            cu_seqlens_k=cu0,
+            out=torch.empty((0, 4, 32), device=device, dtype=torch.bfloat16),
+        )
+
+    # (4) total_k == 0 (NULL data_ptr) + sink + Split-KV (BF16 & FP8)
+    cu_q1 = torch.tensor([0, 16], dtype=torch.int32, device=device)
+    cu_k0 = torch.tensor([0, 0], dtype=torch.int32, device=device)
+    sink = torch.tensor([1.0, 2.0, -1.0, 0.5], device=device)
+    for dt in (torch.bfloat16, torch.float8_e4m3fn):
+        qt = torch.randn(16, 4, 64, device=device).to(dt)
+        kt = torch.empty((0, 2, 64), device=device, dtype=dt)
+        vt = torch.empty((0, 2, 64), device=device, dtype=dt)
+        o0, l0 = flash_attn_varlen_func(
+            qt, kt, vt, cu_seqlens_q=cu_q1, cu_seqlens_k=cu_k0,
+            learnable_sink=sink, num_splits=2, return_lse=True,
+        )
+        assert (o0 == 0).all()
+        assert l0 is not None and (l0 - sink[:, None]).abs().max().item() < 1e-4
+
+
