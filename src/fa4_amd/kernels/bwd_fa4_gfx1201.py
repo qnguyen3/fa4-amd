@@ -48,6 +48,7 @@ from ._common import (
     check_rdna4_arch,
     current_raw_stream,
     ensure_flydsl_unit_stride,
+    get_device_num_cus,
     get_dummy_f32,
     get_dummy_i32,
     invoke_mask_mod,
@@ -4540,6 +4541,7 @@ def run_fa4_bwd_gfx1201(
 
     cfg = select_bwd_config(
         arch=arch,
+        cu_count=get_device_num_cus(dev_idx),
         dtype="bf16" if q.dtype == torch.bfloat16 else "f16",
         head_dim_qk=head_dim_qk,
         head_dim_v=head_dim_v,

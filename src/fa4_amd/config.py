@@ -13,6 +13,7 @@ Provides:
 from __future__ import annotations
 
 import json
+import logging
 import os
 from dataclasses import asdict, dataclass
 from functools import lru_cache
@@ -27,6 +28,8 @@ from .kernels._common import (
     normalize_arch,
 )
 from .types import BwdConfig, FwdConfig
+
+logger = logging.getLogger(__name__)
 
 TUNING_SCHEMA_VERSION = 1
 
@@ -178,14 +181,14 @@ DEFAULT_RDNA4_TUNING_TABLE: Dict[str, Any] = {
     },
     "bwd": {
         "gfx1201": {
-            "bf16|dqk128|dv128|c1|medium|gqa1": {"mode": "two_role", "waves_per_eu": 2},
-            "bf16|dqk128|dv128|c1|long|gqa1": {"mode": "two_role", "waves_per_eu": 2},
-            "bf16|dqk128|dv128|c1|medium|gqa0": {"mode": "two_role", "waves_per_eu": 2},
-            "bf16|dqk64|dv64|c1|medium|gqa1": {"mode": "two_role", "waves_per_eu": 2},
+            "bf16|dqk128|dv128|c1|medium|gqa1": {"mode": "two_role"},
+            "bf16|dqk128|dv128|c1|long|gqa1": {"mode": "two_role"},
+            "bf16|dqk128|dv128|c1|medium|gqa0": {"mode": "two_role"},
+            "bf16|dqk64|dv64|c1|medium|gqa1": {"mode": "two_role"},
         },
         "gfx1200": {
-            "bf16|dqk128|dv128|c1|medium|gqa1": {"mode": "two_role", "waves_per_eu": 2},
-            "bf16|dqk64|dv64|c1|medium|gqa1": {"mode": "two_role", "waves_per_eu": 2},
+            "bf16|dqk128|dv128|c1|medium|gqa1": {"mode": "two_role"},
+            "bf16|dqk64|dv64|c1|medium|gqa1": {"mode": "two_role"},
         },
     },
 }
@@ -229,7 +232,8 @@ def get_active_tuning_table() -> Dict[str, Any]:
         return DEFAULT_RDNA4_TUNING_TABLE
     try:
         ext = _load_external_table_cached(str(p.resolve()), p.stat().st_mtime_ns)
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Ignoring invalid FA4_AMD_TUNING_FILE %s: %s", p, exc)
         return DEFAULT_RDNA4_TUNING_TABLE
 
     merged: Dict[str, Any] = {
@@ -483,7 +487,9 @@ def select_bwd_config(
     mode = "two_role"
     block_m: Optional[int] = None
     block_n: Optional[int] = None
-    waves_per_eu: Optional[int] = 1 if (d_qk_pad > 128 or d_v_pad > 128) else 2
+    # Leave waves_per_eu unset by default so Role-1 (dkv) and Role-2 (dq) keep
+    # their distinct per-role defaults (e.g. dkv=2, dq=4/8) unless overridden.
+    waves_per_eu: Optional[int] = None
 
     active = get_active_tuning_table() if table is None else table
     arch_entries = active.get("bwd", {}).get(norm_arch, {})

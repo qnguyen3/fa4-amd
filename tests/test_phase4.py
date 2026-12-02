@@ -649,6 +649,206 @@ def test_phase4_autotuner_smoke():
 
 
 # ==============================================================================
+# 7b. Phase 4 Review Regression Tests
+# ==============================================================================
+
+
+@pytest.mark.phase4
+@pytest.mark.fa4
+def test_phase4_torch_compile_noncontiguous_transposed_and_opcheck():
+    """Verify non-contiguous transposed inputs work under torch.compile(fullgraph=True) + opcheck."""
+    device = _require_rdna4()
+    torch.manual_seed(123)
+
+    q_base = torch.randn(2, 8, 128, 64, device=device, dtype=torch.bfloat16)
+    k_base = torch.randn(2, 2, 128, 64, device=device, dtype=torch.bfloat16)
+    v_base = torch.randn(2, 2, 128, 64, device=device, dtype=torch.bfloat16)
+
+    qt = q_base.transpose(1, 2).detach().requires_grad_(True)
+    kt = k_base.transpose(1, 2).detach().requires_grad_(True)
+    vt = v_base.transpose(1, 2).detach().requires_grad_(True)
+
+    @torch.compile(fullgraph=True)
+    def compiled_transposed(qi, ki, vi):
+        return flash_attn_func(qi, ki, vi, causal=True)[0]
+
+    out_c = compiled_transposed(qt, kt, vt)
+    out_c.float().sum().backward()
+    grads_c = (qt.grad.clone(), kt.grad.clone(), vt.grad.clone())
+
+    qt.grad = kt.grad = vt.grad = None
+    out_e = flash_attn_func(qt, kt, vt, causal=True)[0]
+    out_e.float().sum().backward()
+
+    assert torch.equal(out_c, out_e)
+    for gc, ge in zip(grads_c, (qt.grad, kt.grad, vt.grad)):
+        assert gc.shape == ge.shape
+        assert torch.allclose(gc.float(), ge.float(), atol=1e-4, rtol=1e-4)
+
+    # Verify opcheck on dense transposed and varlen packed ops.
+    torch.library.opcheck(
+        torch.ops.fa4_amd.flash_attn_fwd,
+        (
+            q_base.transpose(1, 2).detach().requires_grad_(True),
+            k_base.transpose(1, 2).detach().requires_grad_(True),
+            v_base.transpose(1, 2).detach().requires_grad_(True),
+        ),
+        {"causal": True, "need_lse": True, "return_lse": True},
+    )
+
+    cu = torch.tensor([0, 64, 160], dtype=torch.int32, device=device)
+    qv = torch.randn(160, 8, 64, device=device, dtype=torch.bfloat16, requires_grad=True)
+    kv = torch.randn(160, 2, 64, device=device, dtype=torch.bfloat16, requires_grad=True)
+    vv = torch.randn(160, 2, 64, device=device, dtype=torch.bfloat16, requires_grad=True)
+    torch.library.opcheck(
+        torch.ops.fa4_amd.flash_attn_varlen_fwd,
+        (qv, kv, vv),
+        {
+            "cu_seqlens_q": cu,
+            "cu_seqlens_k": cu,
+            "max_seqlen_q": 96,
+            "max_seqlen_k": 96,
+            "causal": True,
+            "need_lse": True,
+            "return_lse": True,
+        },
+    )
+
+    # Also verify 4D padded seqused_q/k with transposed inputs under torch.compile(fullgraph=True).
+    su = torch.tensor([64, 96], dtype=torch.int32, device=device)
+    qt4 = q_base.transpose(1, 2).detach().requires_grad_(True)
+    kt4 = k_base.transpose(1, 2).detach().requires_grad_(True)
+    vt4 = v_base.transpose(1, 2).detach().requires_grad_(True)
+
+    @torch.compile(fullgraph=True)
+    def compiled_su(qi, ki, vi, sui):
+        return flash_attn_varlen_func(
+            qi, ki, vi, seqused_q=sui, seqused_k=sui,
+            max_seqlen_q=96, max_seqlen_k=96, causal=True,
+        )[0]
+
+    o4 = compiled_su(qt4, kt4, vt4, su)
+    o4.float().sum().backward()
+    assert qt4.grad is not None and (qt4.grad[0, 64:] == 0).all()
+
+
+@pytest.mark.phase4
+@pytest.mark.fa4
+def test_phase4_bwd_config_preserves_per_role_wpe():
+    """Verify select_bwd_config leaves waves_per_eu unset by default so Role-2 keeps dq_wpe=8/4."""
+    from fa4_amd.cache_utils import get_last_kernel_stats, reset_last_kernel_stats
+
+    device = _require_rdna4()
+    cfg = select_bwd_config(
+        arch="gfx1201", dtype="bf16", head_dim_qk=128, causal=True, seqlen_q=1024, has_gqa=True
+    )
+    assert cfg.mode == "two_role" and cfg.waves_per_eu is None
+
+    q = torch.randn(1, 128, 8, 128, device=device, dtype=torch.bfloat16)
+    k = torch.randn(1, 128, 2, 128, device=device, dtype=torch.bfloat16)
+    v = torch.randn(1, 128, 2, 128, device=device, dtype=torch.bfloat16)
+    out, lse = flash_attn_func(q, k, v, causal=True, return_lse=True)
+    dout = torch.randn_like(out)
+
+    reset_last_kernel_stats()
+    flash_attn_bwd(q, k, v, out, dout, lse, causal=True)
+    dq_st = get_last_kernel_stats("fa4_bwd_dq")
+    dkv_st = get_last_kernel_stats("fa4_bwd_dkv")
+    assert dq_st and "_wpe8_" in dq_st[0]["name"], dq_st
+    assert dkv_st and "_wpe2_" in dkv_st[0]["name"], dkv_st
+
+
+@pytest.mark.phase4
+@pytest.mark.fa4
+def test_phase4_cache_disable_still_records_stats_and_enforces_spills(monkeypatch: pytest.MonkeyPatch):
+    """Verify FA4_AMD_DISABLE_CACHE=1 still collects AMDGPU stats for zero-spill verification."""
+    from fa4_amd.cache_utils import clear_memory_cache
+
+    _require_rdna4()
+    clear_memory_cache()
+    monkeypatch.setenv("FA4_AMD_DISABLE_CACHE", "1")
+    try:
+        best, _ = autotune_fwd_shape(
+            batch=1,
+            seqlen_q=256,
+            seqlen_kv=256,
+            num_heads=4,
+            num_heads_kv=2,
+            head_dim_qk=64,
+            dtype="bf16",
+            causal=True,
+            candidates=[FwdConfig(block_m=128, block_n=32, waves_per_eu=2)],
+            warmup=1,
+            iters=2,
+            verify=True,
+            require_zero_spill=True,
+            flush_l3=False,
+        )
+        assert best is not None and best.vgpr_count > 0 and best.lds_bytes > 0
+        assert best.vgpr_spill_count == 0 and best.scratch_bytes == 0
+    finally:
+        clear_memory_cache()
+
+
+@pytest.mark.phase4
+@pytest.mark.fa4
+def test_phase4_corrupt_disk_cache_recovery_and_arch_isolation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Verify corrupt .o recovery, in-process arch isolation, and precompile_cli env restoration."""
+    from fa4_amd.cache_utils import clear_memory_cache
+
+    device = _require_rdna4()
+    monkeypatch.setenv("FA4_AMD_CACHE_DIR", str(tmp_path))
+    clear_memory_cache()
+    try:
+        q = torch.randn(1, 128, 4, 64, device=device, dtype=torch.bfloat16)
+        k = torch.randn(1, 128, 2, 64, device=device, dtype=torch.bfloat16)
+        v = torch.randn(1, 128, 2, 64, device=device, dtype=torch.bfloat16)
+        out_ref, _ = flash_attn_func(q, k, v, causal=True)
+        arch = get_device_profile(0).arch
+        objs = list((tmp_path / arch).glob("fa4_fwd_*.o"))
+        assert len(objs) == 1
+
+        # Corrupt disk object and verify next cold load recompiles and replaces it.
+        objs[0].write_bytes(b"CORRUPTED_ELF")
+        clear_memory_cache()
+        out_rec, _ = flash_attn_func(q, k, v, causal=True)
+        assert torch.equal(out_rec, out_ref)
+        assert objs[0].read_bytes()[:4] == b"\x7fELF"
+
+        # Toggle COMPILE_ONLY + FLYDSL_GPU_ARCH=gfx1200 in-process without cache_clear().
+        monkeypatch.setenv("COMPILE_ONLY", "1")
+        monkeypatch.setenv("FLYDSL_GPU_ARCH", "gfx1200")
+        flash_attn_func(q, k, v, causal=True)
+        assert len(list((tmp_path / "gfx1200").glob("fa4_fwd_*.o"))) == 1
+    finally:
+        clear_memory_cache()
+
+    # precompile_cli(--arch gfx1200) must not leak COMPILE_ONLY / FLYDSL_GPU_ARCH into process env.
+    monkeypatch.delenv("COMPILE_ONLY", raising=False)
+    monkeypatch.delenv("FLYDSL_GPU_ARCH", raising=False)
+    rc = precompile_cli(
+        ["--profiles", "dit", "--arch", "gfx1200", "--cache-dir", str(tmp_path), "--clear", "--quiet"]
+    )
+    assert rc == 0
+    assert "COMPILE_ONLY" not in os.environ
+    assert "FLYDSL_GPU_ARCH" not in os.environ
+
+
+@pytest.mark.phase4
+@pytest.mark.fa4
+def test_phase4_auto_split_partial_override():
+    """Verify num_splits=0 with partial FwdConfig(block_m=128) re-selects non-split defaults cleanly."""
+    device = _require_rdna4()
+    torch.manual_seed(77)
+    q = torch.randn(4, 256, 16, 128, device=device, dtype=torch.bfloat16)
+    k = torch.randn(4, 256, 4, 128, device=device, dtype=torch.bfloat16)
+    v = torch.randn(4, 256, 4, 128, device=device, dtype=torch.bfloat16)
+    out, _ = flash_attn_func(q, k, v, causal=True, num_splits=0, config=FwdConfig(block_m=128))
+    out_ref, _ = flash_attn_func(q, k, v, causal=True, num_splits=1, config=FwdConfig(block_m=128))
+    assert torch.equal(out, out_ref)
+
+
+# ==============================================================================
 # 8. Exhaustive Randomized Soak / Fuzz Suite (@pytest.mark.slow)
 # ==============================================================================
 

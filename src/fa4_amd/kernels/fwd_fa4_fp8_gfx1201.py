@@ -2446,7 +2446,7 @@ def run_fa4_fp8_fwd_gfx1201(
             group_size=group_size,
             num_cus=num_cus,
         )
-        if eff_num_splits == 1 and block_m is None and block_n is None and waves_per_eu is None:
+        if eff_num_splits == 1:
             sel_cfg = select_fwd_config(
                 arch=arch,
                 cu_count=num_cus,

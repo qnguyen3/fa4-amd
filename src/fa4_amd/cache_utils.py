@@ -26,7 +26,7 @@ import threading
 import time
 import uuid
 from contextlib import contextmanager
-from functools import lru_cache
+from functools import lru_cache, wraps
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -51,6 +51,7 @@ _CACHE_ENV_VARS = (
     "FLYDSL_COMPILE_OPT_LEVEL",
     "FLYDSL_COMPILE_BACKEND",
     "FLYDSL_COMPILE_LLVM_DIR",
+    "FLYDSL_COMPILE_ROCM_PATH",
     "FLYDSL_DEBUG_ENABLE_DEBUG_INFO",
 )
 
@@ -69,12 +70,24 @@ _LRU_CLEAR_HOOKS: List[Callable[[], None]] = []
 
 
 def register_lru_cache(maxsize: int = 256):
-    """Wrap a ``get_cached_*`` function with ``lru_cache`` and register it for ``clear_memory_cache``."""
+    """Wrap a ``get_cached_*`` function with ``lru_cache`` keyed by active target arch."""
 
     def _decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
-        cached = lru_cache(maxsize=maxsize)(fn)
-        _LRU_CLEAR_HOOKS.append(cached.cache_clear)
-        return cached
+        @lru_cache(maxsize=maxsize)
+        def _cached(_target_arch: str, *args: Any, **kwargs: Any) -> Any:
+            del _target_arch
+            return fn(*args, **kwargs)
+
+        @wraps(fn)
+        def _wrapper(*args: Any, **kwargs: Any) -> Any:
+            dev_idx = args[0] if args else kwargs.get("device_index", 0)
+            arch = get_device_arch(dev_idx)
+            return _cached(arch, *args, **kwargs)
+
+        _wrapper.cache_clear = _cached.cache_clear
+        _wrapper.cache_info = _cached.cache_info
+        _LRU_CLEAR_HOOKS.append(_cached.cache_clear)
+        return _wrapper
 
     return _decorator
 
@@ -479,12 +492,13 @@ class PersistentKernelLauncher:
         obj_path: Path,
         meta_path: Path,
         lock_path: Path,
+        overwrite: bool = False,
     ) -> List[Dict[str, Any]]:
         stats: List[Dict[str, Any]] = []
         try:
             obj_path.parent.mkdir(parents=True, exist_ok=True)
             with _file_lock(lock_path, exclusive=True):
-                if obj_path.is_file():
+                if obj_path.is_file() and not overwrite:
                     stats = parse_amdgpu_kernel_stats(obj_path.read_bytes())
                     return stats
                 with tempfile.TemporaryDirectory(prefix="fa4-amd-export-") as tmp:
@@ -594,6 +608,7 @@ class PersistentKernelLauncher:
             use_disk = self._disk_cacheable and is_disk_cache_enabled() and sys.platform.startswith("linux")
             key_hash = ""
             obj_path = meta_path = lock_path = None
+            overwrite_corrupt = False
             if use_disk:
                 key_hash = compute_cache_key(
                     kernel_family=self.kernel_family,
@@ -603,6 +618,7 @@ class PersistentKernelLauncher:
                     abi_sig=abi_sig,
                 )
                 obj_path, meta_path, lock_path = self._artifact_paths(key_hash)
+                had_file = obj_path.is_file()
                 loaded = self._try_load_from_disk(obj_path, meta_path, lock_path)
                 if loaded is not None:
                     self._mem_cf[abi_sig] = loaded
@@ -613,6 +629,7 @@ class PersistentKernelLauncher:
                         self._mem_stats[abi_sig] = loaded_st
                     loaded(*full_args)
                     return loaded
+                overwrite_corrupt = had_file
 
             # Disk miss (or disk cache disabled): build & JIT compile via FlyDSL.
             with _STATS_LOCK:
@@ -632,14 +649,18 @@ class PersistentKernelLauncher:
                     raise
 
             self._mem_cf[abi_sig] = cf
-            if use_disk and cf is not None and obj_path is not None and meta_path is not None and lock_path is not None:
-                stats = self._save_to_disk(
-                    cf,
-                    key_hash=key_hash,
-                    obj_path=obj_path,
-                    meta_path=meta_path,
-                    lock_path=lock_path,
-                )
+            if cf is not None:
+                if use_disk and obj_path is not None and meta_path is not None and lock_path is not None:
+                    stats = self._save_to_disk(
+                        cf,
+                        key_hash=key_hash,
+                        obj_path=obj_path,
+                        meta_path=meta_path,
+                        lock_path=lock_path,
+                        overwrite=overwrite_corrupt,
+                    )
+                else:
+                    stats = inspect_compiled_function_stats(cf)
                 if stats:
                     self._mem_stats[abi_sig] = stats
                 _record_stats(self.kernel_family, stats)
@@ -864,31 +885,40 @@ def precompile_cli(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--quiet", action="store_true", help="Suppress per-shape progress lines.")
     args = parser.parse_args(argv)
 
-    if args.cache_dir:
-        os.environ["FA4_AMD_CACHE_DIR"] = args.cache_dir
-    if args.arch:
-        norm = normalize_arch(args.arch)
-        if not is_rdna4_arch(norm):
-            parser.error(f"--arch must be gfx1200 or gfx1201, got {args.arch!r}")
-        os.environ["FLYDSL_GPU_ARCH"] = norm
-        os.environ["COMPILE_ONLY"] = "1"
-    if args.clear:
-        removed = clear_disk_cache(args.arch or None)
+    prev_env = {k: os.environ.get(k) for k in ("FA4_AMD_CACHE_DIR", "FLYDSL_GPU_ARCH", "COMPILE_ONLY")}
+    try:
+        if args.cache_dir:
+            os.environ["FA4_AMD_CACHE_DIR"] = args.cache_dir
+        if args.arch:
+            norm = normalize_arch(args.arch)
+            if not is_rdna4_arch(norm):
+                parser.error(f"--arch must be gfx1200 or gfx1201, got {args.arch!r}")
+            os.environ["FLYDSL_GPU_ARCH"] = norm
+            os.environ["COMPILE_ONLY"] = "1"
+        if args.clear:
+            clear_memory_cache()
+            removed = clear_disk_cache(args.arch or None)
+            if not args.quiet:
+                print(f"[fa4-amd-precompile] Cleared {removed} cached kernel objects")
+
+        shapes: List[Dict[str, Any]] = []
+        for p in args.profiles:
+            shapes.extend(DEFAULT_PRECOMPILE_PROFILES[p])
+
+        summary = precompile_shapes(shapes, verbose=not args.quiet)
         if not args.quiet:
-            print(f"[fa4-amd-precompile] Cleared {removed} cached kernel objects")
-
-    shapes: List[Dict[str, Any]] = []
-    for p in args.profiles:
-        shapes.extend(DEFAULT_PRECOMPILE_PROFILES[p])
-
-    summary = precompile_shapes(shapes, verbose=not args.quiet)
-    if not args.quiet:
-        print(
-            f"[fa4-amd-precompile] Done: {summary['compiled_shapes']} shapes in "
-            f"{summary['elapsed_s']:.2f}s | cache={summary['cache_dir']} "
-            f"({summary['disk_entries']} objects, {summary['disk_bytes'] / (1024 * 1024):.2f} MiB)"
-        )
-    return 0
+            print(
+                f"[fa4-amd-precompile] Done: {summary['compiled_shapes']} shapes in "
+                f"{summary['elapsed_s']:.2f}s | cache={summary['cache_dir']} "
+                f"({summary['disk_entries']} objects, {summary['disk_bytes'] / (1024 * 1024):.2f} MiB)"
+            )
+        return 0
+    finally:
+        for k, v in prev_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
 
 
 __all__ = [

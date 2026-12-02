@@ -282,11 +282,23 @@ def _flash_attn_bwd_fake(
         deterministic,
         bwd_mode,
     )
-    dq = torch.empty_like(q) if compute_dq else torch.empty((0,), dtype=q.dtype, device=q.device)
-    dk = torch.empty_like(k) if compute_dk else torch.empty((0,), dtype=k.dtype, device=k.device)
-    dv = torch.empty_like(v) if compute_dv else torch.empty((0,), dtype=v.dtype, device=v.device)
+    dq = (
+        torch.empty_like(q, memory_format=torch.contiguous_format)
+        if compute_dq
+        else torch.empty((0,), dtype=q.dtype, device=q.device)
+    )
+    dk = (
+        torch.empty_like(k, memory_format=torch.contiguous_format)
+        if compute_dk
+        else torch.empty((0,), dtype=k.dtype, device=k.device)
+    )
+    dv = (
+        torch.empty_like(v, memory_format=torch.contiguous_format)
+        if compute_dv
+        else torch.empty((0,), dtype=v.dtype, device=v.device)
+    )
     dsink = (
-        torch.empty_like(learnable_sink)
+        torch.empty_like(learnable_sink, memory_format=torch.contiguous_format)
         if learnable_sink is not None
         else torch.empty((0,), dtype=torch.float32, device=q.device)
     )
@@ -651,11 +663,23 @@ def _flash_attn_varlen_bwd_fake(
         deterministic,
         bwd_mode,
     )
-    dq = torch.empty_like(q) if compute_dq else torch.empty((0,), dtype=q.dtype, device=q.device)
-    dk = torch.empty_like(k) if compute_dk else torch.empty((0,), dtype=k.dtype, device=k.device)
-    dv = torch.empty_like(v) if compute_dv else torch.empty((0,), dtype=v.dtype, device=v.device)
+    dq = (
+        torch.empty_like(q, memory_format=torch.contiguous_format)
+        if compute_dq
+        else torch.empty((0,), dtype=q.dtype, device=q.device)
+    )
+    dk = (
+        torch.empty_like(k, memory_format=torch.contiguous_format)
+        if compute_dk
+        else torch.empty((0,), dtype=k.dtype, device=k.device)
+    )
+    dv = (
+        torch.empty_like(v, memory_format=torch.contiguous_format)
+        if compute_dv
+        else torch.empty((0,), dtype=v.dtype, device=v.device)
+    )
     dsink = (
-        torch.empty_like(learnable_sink)
+        torch.empty_like(learnable_sink, memory_format=torch.contiguous_format)
         if learnable_sink is not None
         else torch.empty((0,), dtype=torch.float32, device=q.device)
     )

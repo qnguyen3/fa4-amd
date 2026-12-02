@@ -32,7 +32,7 @@ from .config import (
     seqlen_bucket,
 )
 from .interface import flash_attn_bwd, flash_attn_func
-from .kernels._common import RDNA4_LDS_CAPACITY_BYTES
+from .kernels._common import RDNA4_LDS_CAPACITY_BYTES, is_rdna4_arch, normalize_arch
 from .kernels.fwd_fa4_fp8_gfx1201 import get_fa4_fp8_fwd_lds_bytes
 from .kernels.fwd_fa4_gfx1201 import get_fa4_fwd_lds_bytes
 from .types import TensorwiseScales
@@ -147,8 +147,17 @@ def candidate_bwd_configs(
     modes: Tuple[str, ...] = (
         ("two_role",) if (deterministic or d_qk_pad > 128 or d_v_pad > 128) else ("two_role", "fused")
     )
-    wpes = (1, 2) if (d_qk_pad <= 128 and d_v_pad <= 128) else (1,)
-    return [BwdConfig(mode=m, waves_per_eu=w) for m in modes for w in wpes]
+    out: List[BwdConfig] = []
+    for m in modes:
+        if m == "two_role":
+            wpes: Tuple[Optional[int], ...] = (
+                (None, 1, 2) if (d_qk_pad <= 128 and d_v_pad <= 128) else (None, 1)
+            )
+        else:
+            wpes = (1, 2)
+        for w in wpes:
+            out.append(BwdConfig(mode=m, waves_per_eu=w))
+    return out
 
 
 def _quant_fp8(x: torch.Tensor, hkv: int) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -189,8 +198,8 @@ def _sdpa_fp32_fwd_ref(
     return out.transpose(1, 2).contiguous()
 
 
-def _check_zero_spills(families: Sequence[str]) -> Tuple[bool, int, int, int, int]:
-    """Return ``(zero_spill, max_vgpr, total_vgpr_spills, max_scratch, max_lds)``."""
+def _check_zero_spills(families: Sequence[str]) -> Tuple[bool, int, int, int, int, str]:
+    """Return ``(zero_spill, max_vgpr, total_vgpr_spills, max_scratch, max_lds, fail_reason)``."""
     max_vgpr = 0
     total_spills = 0
     max_scratch = 0
@@ -206,8 +215,11 @@ def _check_zero_spills(families: Sequence[str]) -> Tuple[bool, int, int, int, in
             total_spills += int(st.get("vgpr_spill_count", 0))
             max_scratch = max(max_scratch, int(st.get("scratch_bytes", 0)))
             max_lds = max(max_lds, int(st.get("lds_bytes", 0)))
-    zero_spill = (total_spills == 0 and max_scratch == 0) if found_any else True
-    return zero_spill, max_vgpr, total_spills, max_scratch, max_lds
+    if not found_any:
+        return False, max_vgpr, total_spills, max_scratch, max_lds, "missing_kernel_stats"
+    zero_spill = total_spills == 0 and max_scratch == 0
+    reason = "ok" if zero_spill else f"vgpr_spill(spills={total_spills}, scratch={max_scratch}B)"
+    return zero_spill, max_vgpr, total_spills, max_scratch, max_lds, reason
 
 
 def _time_fn(
@@ -289,11 +301,7 @@ def autotune_fwd_shape(
         scales = None
 
     ref = _sdpa_fp32_fwd_ref(q, k, v, causal=causal, scales=scales) if verify else None
-    ref_dt = (
-        _sdpa_fp32_fwd_ref(q.to(q.dtype), k.to(k.dtype), v.to(v.dtype), causal=causal)
-        if (verify and not is_fp8)
-        else None
-    )
+    ref_dt = ref.to(q.dtype).float() if (ref is not None and not is_fp8) else None
     flush_buf = (
         torch.empty(_L3_FLUSH_BYTES // 4, dtype=torch.float32, device=device) if flush_l3 else None
     )
@@ -313,13 +321,13 @@ def autotune_fwd_shape(
             results.append(AutotuneCandidateResult(config=cfg, valid=False, reason=f"runtime_error: {exc}"))
             continue
 
-        zero_spill, vgprs, spills, scratch, lds = _check_zero_spills((family,))
+        zero_spill, vgprs, spills, scratch, lds, spill_reason = _check_zero_spills((family,))
         if require_zero_spill and not zero_spill:
             results.append(
                 AutotuneCandidateResult(
                     config=cfg,
                     valid=False,
-                    reason=f"vgpr_spill(spills={spills}, scratch={scratch}B)",
+                    reason=spill_reason,
                     vgpr_count=vgprs,
                     vgpr_spill_count=spills,
                     scratch_bytes=scratch,
@@ -484,17 +492,19 @@ def autotune_bwd_shape(
             continue
 
         fams = (
-            ("fa4_bwd_fused",)
-            if cfg.mode == "fused"
-            else ("fa4_bwd_dkv", "fa4_bwd_dq")
+            "fa4_bwd_preprocess",
+            "fa4_bwd_dkv",
+            "fa4_bwd_dq",
+            "fa4_bwd_fused",
+            "fa4_bwd_postprocess",
         )
-        zero_spill, vgprs, spills, scratch, lds = _check_zero_spills(fams)
+        zero_spill, vgprs, spills, scratch, lds, spill_reason = _check_zero_spills(fams)
         if require_zero_spill and not zero_spill:
             results.append(
                 AutotuneCandidateResult(
                     config=cfg,
                     valid=False,
-                    reason=f"vgpr_spill(spills={spills}, scratch={scratch}B)",
+                    reason=spill_reason,
                     vgpr_count=vgprs,
                     vgpr_spill_count=spills,
                     scratch_bytes=scratch,
@@ -577,7 +587,9 @@ def build_tuning_table_from_results(
     device_index: int = 0,
 ) -> Dict[str, Any]:
     """Assemble a versioned tuning table JSON dict from autotuned winners."""
-    eff_arch = get_device_profile(device_index).arch if arch is None else arch
+    eff_arch = get_device_profile(device_index).arch if arch is None else normalize_arch(arch)
+    if not is_rdna4_arch(eff_arch):
+        raise ValueError(f"Unsupported non-RDNA 4 arch {arch!r}; expected gfx1200 or gfx1201")
     table: Dict[str, Any] = {
         "schema_version": TUNING_SCHEMA_VERSION,
         "fwd": {eff_arch: {}},

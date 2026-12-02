@@ -2629,8 +2629,8 @@ def run_fa4_fwd_gfx1201(
             group_size=group_size,
             num_cus=num_cus,
         )
-        # Re-select non-split tiles if auto heuristic chose num_splits == 1.
-        if eff_num_splits == 1 and block_m is None and block_n is None and waves_per_eu is None:
+        # Re-select non-split config if auto heuristic chose num_splits == 1.
+        if eff_num_splits == 1:
             sel_cfg = select_fwd_config(
                 arch=arch,
                 cu_count=num_cus,
