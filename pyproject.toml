@@ -4,24 +4,37 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fa4-amd"
-version = "0.1.0"
-description = "Flash Attention 4 implementation for AMD RDNA 4 GPUs (starting with Radeon AI PRO R9700 / gfx1201)"
+version = "0.2.0"
+description = "Flash Attention 4 implementation for AMD RDNA 4 GPUs (gfx1201 / gfx1200) via FlyDSL"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"
-# Install a ROCm-enabled PyTorch wheel matching your ROCm / gfx1201 runtime,
+keywords = ["flash-attention", "rocm", "amd", "rdna4", "gfx1201", "gfx1200", "flydsl", "pytorch"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+# Install a ROCm-enabled PyTorch wheel matching your ROCm / RDNA 4 runtime,
 # together with FlyDSL for kernel compilation.
 dependencies = [
     "torch",
     "flydsl",
     "numpy",
-    "pytest",
 ]
 
 [project.optional-dependencies]
 dev = [
+    "pytest",
     "ruff",
 ]
+
+[project.scripts]
+fa4-amd-precompile = "fa4_amd.cache_utils:precompile_cli"
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -32,4 +45,6 @@ addopts = "-ra"
 markers = [
     "baseline: tests targeting the vendored aiter gfx1201 baseline kernel",
     "fa4: tests targeting our custom fa4_amd kernel and interface",
+    "phase4: Phase 4 generalization, cache, torch.compile, HIP Graph, and canary tests",
+    "slow: exhaustive soak/fuzz and multi-subprocess tests (deselect with '-m \"not slow\"' for <60s smoke)",
 ]

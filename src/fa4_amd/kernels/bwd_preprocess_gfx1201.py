@@ -24,7 +24,7 @@ from flydsl.expr.typing import Vector as Vec
 from ._common import (
     LOG2E,
     as_global_ptr,
-    check_gfx1201_arch,
+    check_rdna4_arch,
     current_raw_stream,
     ensure_flydsl_unit_stride,
     get_dummy_f32,
@@ -477,10 +477,14 @@ def build_bwd_preprocess_gfx1201_module(
         stream = kwargs.pop("stream", fx.Stream(None))
         run_compiled(launch_bwd_preprocess, *args, stream)
 
+    _launch._jit_fn = launch_bwd_preprocess
     return _launch
 
 
-@lru_cache(maxsize=64)
+from ..cache_utils import register_lru_cache as _register_lru_cache
+
+
+@_register_lru_cache(maxsize=64)
 def get_cached_bwd_preprocess_gfx1201(
     device_index: int,
     head_dim_v: int,
@@ -491,15 +495,32 @@ def get_cached_bwd_preprocess_gfx1201(
     has_cu_seqlens_q: bool,
     has_seqused_q: bool,
 ):
-    del device_index
-    return build_bwd_preprocess_gfx1201_module(
-        head_dim_v=head_dim_v,
-        head_dim_qk=head_dim_qk,
-        dtype_str=dtype_str,
-        zero_dq_accum=zero_dq_accum,
-        has_dlse=has_dlse,
-        has_cu_seqlens_q=has_cu_seqlens_q,
-        has_seqused_q=has_seqused_q,
+    from ..cache_utils import get_persistent_launcher
+
+    spec_key = (
+        head_dim_v,
+        head_dim_qk,
+        dtype_str,
+        zero_dq_accum,
+        has_dlse,
+        has_cu_seqlens_q,
+        has_seqused_q,
+    )
+    return get_persistent_launcher(
+        kernel_family="fa4_bwd_preprocess",
+        device_index=device_index,
+        source_files=(__file__,),
+        spec_key=spec_key,
+        disk_cacheable=True,
+        builder_fn=lambda: build_bwd_preprocess_gfx1201_module(
+            head_dim_v=head_dim_v,
+            head_dim_qk=head_dim_qk,
+            dtype_str=dtype_str,
+            zero_dq_accum=zero_dq_accum,
+            has_dlse=has_dlse,
+            has_cu_seqlens_q=has_cu_seqlens_q,
+            has_seqused_q=has_seqused_q,
+        ),
     )
 
 
@@ -704,21 +725,31 @@ def build_bwd_dsink_reduce_gfx1201_module(
         stream = kwargs.pop("stream", fx.Stream(None))
         run_compiled(launch_dsink_reduce, *args, stream)
 
+    _launch._jit_fn = launch_dsink_reduce
     return _launch
 
 
-@lru_cache(maxsize=32)
+@_register_lru_cache(maxsize=32)
 def get_cached_bwd_dsink_reduce_gfx1201(
     device_index: int,
     sink_dtype_str: str,
     has_cu_seqlens_q: bool,
     has_seqused_q: bool,
 ):
-    del device_index
-    return build_bwd_dsink_reduce_gfx1201_module(
-        sink_dtype_str=sink_dtype_str,
-        has_cu_seqlens_q=has_cu_seqlens_q,
-        has_seqused_q=has_seqused_q,
+    from ..cache_utils import get_persistent_launcher
+
+    spec_key = (sink_dtype_str, has_cu_seqlens_q, has_seqused_q)
+    return get_persistent_launcher(
+        kernel_family="fa4_bwd_dsink",
+        device_index=device_index,
+        source_files=(__file__,),
+        spec_key=spec_key,
+        disk_cacheable=True,
+        builder_fn=lambda: build_bwd_dsink_reduce_gfx1201_module(
+            sink_dtype_str=sink_dtype_str,
+            has_cu_seqlens_q=has_cu_seqlens_q,
+            has_seqused_q=has_seqused_q,
+        ),
     )
 
 
@@ -745,7 +776,7 @@ def run_bwd_preprocess_gfx1201(
     import torch
 
     dev_idx = o.device.index
-    check_gfx1201_arch(dev_idx)
+    check_rdna4_arch(dev_idx)
 
     is_cu_q = cu_seqlens_q is not None
     is_su_q = seqused_q is not None

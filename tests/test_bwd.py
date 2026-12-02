@@ -15,11 +15,13 @@ torch = pytest.importorskip("torch")
 
 
 def _require_gfx1201() -> torch.device:
+    from fa4_amd import is_rdna4_arch
+
     if not torch.cuda.is_available():
         pytest.skip("ROCm/CUDA GPU required")
     arch = torch.cuda.get_device_properties(0).gcnArchName.lower().split(":")[0]
-    if not arch.startswith("gfx1201"):
-        pytest.skip(f"gfx1201 GPU required, got {arch!r}")
+    if not is_rdna4_arch(arch):
+        pytest.skip(f"RDNA 4 GPU (gfx1200/gfx1201) required, got {arch!r}")
     return torch.device("cuda", 0)
 
 

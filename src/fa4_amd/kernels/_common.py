@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import inspect
+import os
 import threading
 from functools import lru_cache
 
@@ -18,7 +19,9 @@ from flydsl.utils import env as _fly_env
 
 LOG2E = 1.4426950408889634
 LN2 = 0.6931471805599453
-GFX1201_LDS_CAPACITY_BYTES = 65536
+RDNA4_ARCHES = ("gfx1200", "gfx1201")
+RDNA4_LDS_CAPACITY_BYTES = 65536
+GFX1201_LDS_CAPACITY_BYTES = RDNA4_LDS_CAPACITY_BYTES
 # AMDGPU V# buffer descriptors use 32-bit byte offsets/num_records; cap at 2 GiB
 # per (batch, kv_head) slice to stay safe against both signed and unsigned wrap.
 MAX_BUFFER_DESC_BYTES = (1 << 31) - 1
@@ -103,25 +106,77 @@ def run_compiled(exe, *args):
     cf(*args)
 
 
+def normalize_arch(arch: str) -> str:
+    """Normalize a ROCm arch string (e.g. ``'gfx1201:xnack-'`` -> ``'gfx1201'``)."""
+    return str(arch).strip().lower().split(":", 1)[0]
+
+
+def is_rdna4_arch(arch: str) -> bool:
+    """Return True if ``arch`` is a supported AMD RDNA 4 target (``gfx1200`` or ``gfx1201``)."""
+    return normalize_arch(arch) in RDNA4_ARCHES
+
+
 @lru_cache(maxsize=16)
-def check_gfx1201_arch(device_index: int) -> None:
+def _device_arch_from_torch(device_index: int) -> str:
     import torch
 
-    arch = torch.cuda.get_device_properties(device_index).gcnArchName
-    if not arch.lower().split(":")[0].startswith("gfx1201"):
-        raise ValueError(f"fa4_amd gfx1201 kernel requires gfx1201, got {arch!r}")
+    return normalize_arch(torch.cuda.get_device_properties(device_index).gcnArchName)
+
+
+def get_device_arch(device_index: int) -> str:
+    """Return the normalized target arch for ``device_index``.
+
+    When ``COMPILE_ONLY=1`` and ``FLYDSL_GPU_ARCH`` is set, returns the overridden
+    compile target so cross-compilation (e.g. ``gfx1200`` on a ``gfx1201`` host)
+    validates and keys caches against the target arch.
+    """
+    if _fly_env.compile.compile_only:
+        override = os.environ.get("FLYDSL_GPU_ARCH", "").strip()
+        if override:
+            return normalize_arch(override)
+    return _device_arch_from_torch(device_index)
+
+
+def check_rdna4_arch(device_index: int) -> str:
+    """Validate that ``device_index`` (or ``COMPILE_ONLY`` target) is RDNA 4 (gfx1200/gfx1201)."""
+    arch = get_device_arch(device_index)
+    if not is_rdna4_arch(arch):
+        raise ValueError(
+            f"fa4_amd requires an AMD RDNA 4 GPU ({'/'.join(RDNA4_ARCHES)}), "
+            f"got {arch!r}. If your host also exposes an iGPU (e.g. gfx1103), "
+            f"pin HIP_VISIBLE_DEVICES=0 to select the discrete RDNA 4 GPU."
+        )
+    return arch
+
+
+def check_gfx1201_arch(device_index: int) -> None:
+    """Backwards-compatible alias for :func:`check_rdna4_arch`."""
+    check_rdna4_arch(device_index)
 
 
 @lru_cache(maxsize=16)
-def get_device_num_cus(device_index: int) -> int:
+def _device_num_cus_from_torch(device_index: int) -> int:
     import torch
 
     props = torch.cuda.get_device_properties(device_index)
-    # On RDNA 4 (gfx1201), HIP multi_processor_count reports WGPs (2 CUs per WGP).
-    arch = props.gcnArchName.lower().split(":")[0]
+    # On RDNA 4 (gfx1200/gfx1201), HIP multi_processor_count reports WGPs (2 CUs per WGP).
+    arch = normalize_arch(props.gcnArchName)
     if arch.startswith("gfx12"):
         return int(props.multi_processor_count) * 2
     return int(props.multi_processor_count)
+
+
+def get_device_num_cus(device_index: int) -> int:
+    """Return physical CU count for ``device_index`` (or canonical CU count during cross-compile)."""
+    if _fly_env.compile.compile_only:
+        target = get_device_arch(device_index)
+        try:
+            hw_arch = _device_arch_from_torch(device_index)
+        except Exception:  # noqa: BLE001
+            hw_arch = ""
+        if target != hw_arch:
+            return 32 if target == "gfx1200" else 64
+    return _device_num_cus_from_torch(device_index)
 
 
 def get_dummy_f32(device):

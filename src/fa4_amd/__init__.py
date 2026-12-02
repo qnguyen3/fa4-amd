@@ -1,5 +1,20 @@
-"""Flash Attention 4 implementation for AMD RDNA 4 GPUs (gfx1201+)."""
+# SPDX-License-Identifier: MIT
+"""Flash Attention 4 implementation for AMD RDNA 4 GPUs (gfx1200 / gfx1201)."""
 
+from . import ops as _ops  # noqa: F401
+from .cache_utils import (
+    cache_stats,
+    clear_disk_cache,
+    clear_memory_cache,
+    get_cache_dir,
+    precompile_shapes,
+)
+from .config import (
+    DeviceProfile,
+    get_device_profile,
+    select_bwd_config,
+    select_fwd_config,
+)
 from .interface import (
     BlockSparseTensorsTorch,
     BwdConfig,
@@ -14,18 +29,29 @@ from .interface import (
     flash_attn_func,
     flash_attn_varlen_func,
 )
+from .kernels._common import is_rdna4_arch
 
 __all__ = [
     "BlockSparseTensorsTorch",
     "BwdConfig",
+    "DeviceProfile",
     "FlashAttnFunc",
     "FlashAttnVarlenFunc",
     "FwdConfig",
     "SeqlenInfoQK",
     "TensorwiseScales",
+    "cache_stats",
+    "clear_disk_cache",
+    "clear_memory_cache",
     "create_block_sparse_tensors",
     "flash_attn_bwd",
     "flash_attn_combine",
     "flash_attn_func",
     "flash_attn_varlen_func",
+    "get_cache_dir",
+    "get_device_profile",
+    "is_rdna4_arch",
+    "precompile_shapes",
+    "select_bwd_config",
+    "select_fwd_config",
 ]

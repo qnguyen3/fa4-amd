@@ -22,11 +22,13 @@ class FwdConfig:
     block_m: Optional[int] = None
     block_n: Optional[int] = None
     waves_per_eu: Optional[int] = None
-    rescale_threshold: float = 8.0
-    ex2_emu_freq: int = 0
-    prefetch_k: bool = True
+    rescale_threshold: Optional[float] = None
+    ex2_emu_freq: Optional[int] = None
+    prefetch_k: Optional[bool] = None
     q_in_lds: Optional[bool] = None
     num_splits: Optional[int] = None
+    pack_gqa: Optional[bool] = None
+    lds_vec_width: Optional[int] = None
 
 
 @dataclass(frozen=True)

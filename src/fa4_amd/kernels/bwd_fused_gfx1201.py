@@ -1753,10 +1753,14 @@ def build_bwd_fused_gfx1201_module(
         stream = kwargs.pop("stream", fx.Stream(None))
         run_compiled(launch_bwd_fused, *args, stream)
 
+    _launch._jit_fn = launch_bwd_fused
     return _launch
 
 
-@lru_cache(maxsize=64)
+from ..cache_utils import register_lru_cache as _register_lru_cache
+
+
+@_register_lru_cache(maxsize=64)
 def get_cached_bwd_fused_gfx1201(
     device_index: int,
     head_dim_qk: int,
@@ -1780,26 +1784,56 @@ def get_cached_bwd_fused_gfx1201(
     aux_tensor_specs: Tuple[Tuple[str, int], ...],
     aux_scalar_specs: Tuple[str, ...],
 ):
-    del device_index
-    return build_bwd_fused_gfx1201_module(
-        head_dim_qk=head_dim_qk,
-        head_dim_v=head_dim_v,
-        group_size=group_size,
-        causal=causal,
-        dtype_str=dtype_str,
-        has_window_left=has_window_left,
-        has_window_right=has_window_right,
-        has_softcap=has_softcap,
-        block_n=block_n,
-        block_m=block_m,
-        waves_per_eu=waves_per_eu,
-        has_cu_seqlens_q=has_cu_seqlens_q,
-        has_cu_seqlens_k=has_cu_seqlens_k,
-        has_seqused_q=has_seqused_q,
-        has_seqused_k=has_seqused_k,
-        score_mod=score_mod,
-        score_mod_bwd=score_mod_bwd,
-        mask_mod=mask_mod,
-        aux_tensor_specs=aux_tensor_specs,
-        aux_scalar_specs=aux_scalar_specs,
+    from ..cache_utils import get_persistent_launcher
+
+    spec_key = (
+        head_dim_qk,
+        head_dim_v,
+        group_size,
+        causal,
+        dtype_str,
+        has_window_left,
+        has_window_right,
+        has_softcap,
+        block_n,
+        block_m,
+        waves_per_eu,
+        has_cu_seqlens_q,
+        has_cu_seqlens_k,
+        has_seqused_q,
+        has_seqused_k,
+        score_mod,
+        score_mod_bwd,
+        mask_mod,
+        aux_tensor_specs,
+        aux_scalar_specs,
+    )
+    return get_persistent_launcher(
+        kernel_family="fa4_bwd_fused",
+        device_index=device_index,
+        source_files=(__file__,),
+        spec_key=spec_key,
+        disk_cacheable=(score_mod is None and score_mod_bwd is None and mask_mod is None),
+        builder_fn=lambda: build_bwd_fused_gfx1201_module(
+            head_dim_qk=head_dim_qk,
+            head_dim_v=head_dim_v,
+            group_size=group_size,
+            causal=causal,
+            dtype_str=dtype_str,
+            has_window_left=has_window_left,
+            has_window_right=has_window_right,
+            has_softcap=has_softcap,
+            block_n=block_n,
+            block_m=block_m,
+            waves_per_eu=waves_per_eu,
+            has_cu_seqlens_q=has_cu_seqlens_q,
+            has_cu_seqlens_k=has_cu_seqlens_k,
+            has_seqused_q=has_seqused_q,
+            has_seqused_k=has_seqused_k,
+            score_mod=score_mod,
+            score_mod_bwd=score_mod_bwd,
+            mask_mod=mask_mod,
+            aux_tensor_specs=aux_tensor_specs,
+            aux_scalar_specs=aux_scalar_specs,
+        ),
     )

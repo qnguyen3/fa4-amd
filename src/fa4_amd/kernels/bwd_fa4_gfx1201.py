@@ -45,7 +45,7 @@ from ._common import (
     as_global_ptr,
     aux_scalar_to_flydsl_type,
     bounds_checked_buf_ptr,
-    check_gfx1201_arch,
+    check_rdna4_arch,
     current_raw_stream,
     ensure_flydsl_unit_stride,
     get_dummy_f32,
@@ -2348,6 +2348,7 @@ def build_bwd_dkv_gfx1201_module(
         stream = kwargs.pop("stream", fx.Stream(None))
         run_compiled(launch_bwd_dkv, *args, stream)
 
+    _launch._jit_fn = launch_bwd_dkv
     return _launch
 
 
@@ -3990,6 +3991,7 @@ def build_bwd_dq_gfx1201_module(
         stream = kwargs.pop("stream", fx.Stream(None))
         run_compiled(launch_bwd_dq, *args, stream)
 
+    _launch._jit_fn = launch_bwd_dq
     return _launch
 
 
@@ -4009,7 +4011,10 @@ from .bwd_fused_gfx1201 import (  # noqa: E402
 # ==============================================================================
 
 
-@lru_cache(maxsize=64)
+from ..cache_utils import register_lru_cache as _register_lru_cache
+
+
+@_register_lru_cache(maxsize=64)
 def get_cached_bwd_dkv_gfx1201(
     device_index: int,
     head_dim_qk: int,
@@ -4036,35 +4041,68 @@ def get_cached_bwd_dkv_gfx1201(
     aux_tensor_specs: Tuple[Tuple[str, int], ...],
     aux_scalar_specs: Tuple[str, ...],
 ):
-    del device_index
-    return build_bwd_dkv_gfx1201_module(
-        head_dim_qk=head_dim_qk,
-        head_dim_v=head_dim_v,
-        group_size=group_size,
-        causal=causal,
-        dtype_str=dtype_str,
-        has_window_left=has_window_left,
-        has_window_right=has_window_right,
-        has_softcap=has_softcap,
-        block_n=block_n,
-        block_m=block_m,
-        waves_per_eu=waves_per_eu,
-        dkv_mode=dkv_mode,
-        compact_scratch=compact_scratch,
-        kv_in_regs=kv_in_regs,
-        has_cu_seqlens_q=has_cu_seqlens_q,
-        has_cu_seqlens_k=has_cu_seqlens_k,
-        has_seqused_q=has_seqused_q,
-        has_seqused_k=has_seqused_k,
-        score_mod=score_mod,
-        score_mod_bwd=score_mod_bwd,
-        mask_mod=mask_mod,
-        aux_tensor_specs=aux_tensor_specs,
-        aux_scalar_specs=aux_scalar_specs,
+    from ..cache_utils import get_persistent_launcher
+
+    spec_key = (
+        head_dim_qk,
+        head_dim_v,
+        group_size,
+        causal,
+        dtype_str,
+        has_window_left,
+        has_window_right,
+        has_softcap,
+        block_n,
+        block_m,
+        waves_per_eu,
+        dkv_mode,
+        compact_scratch,
+        kv_in_regs,
+        has_cu_seqlens_q,
+        has_cu_seqlens_k,
+        has_seqused_q,
+        has_seqused_k,
+        score_mod,
+        score_mod_bwd,
+        mask_mod,
+        aux_tensor_specs,
+        aux_scalar_specs,
+    )
+    return get_persistent_launcher(
+        kernel_family="fa4_bwd_dkv",
+        device_index=device_index,
+        source_files=(__file__,),
+        spec_key=spec_key,
+        disk_cacheable=(score_mod is None and score_mod_bwd is None and mask_mod is None),
+        builder_fn=lambda: build_bwd_dkv_gfx1201_module(
+            head_dim_qk=head_dim_qk,
+            head_dim_v=head_dim_v,
+            group_size=group_size,
+            causal=causal,
+            dtype_str=dtype_str,
+            has_window_left=has_window_left,
+            has_window_right=has_window_right,
+            has_softcap=has_softcap,
+            block_n=block_n,
+            block_m=block_m,
+            waves_per_eu=waves_per_eu,
+            dkv_mode=dkv_mode,
+            compact_scratch=compact_scratch,
+            kv_in_regs=kv_in_regs,
+            has_cu_seqlens_q=has_cu_seqlens_q,
+            has_cu_seqlens_k=has_cu_seqlens_k,
+            has_seqused_q=has_seqused_q,
+            has_seqused_k=has_seqused_k,
+            score_mod=score_mod,
+            score_mod_bwd=score_mod_bwd,
+            mask_mod=mask_mod,
+            aux_tensor_specs=aux_tensor_specs,
+            aux_scalar_specs=aux_scalar_specs,
+        ),
     )
 
 
-@lru_cache(maxsize=64)
+@_register_lru_cache(maxsize=64)
 def get_cached_bwd_dq_gfx1201(
     device_index: int,
     head_dim_qk: int,
@@ -4089,29 +4127,60 @@ def get_cached_bwd_dq_gfx1201(
     aux_tensor_specs: Tuple[Tuple[str, int], ...],
     aux_scalar_specs: Tuple[str, ...],
 ):
-    del device_index
-    return build_bwd_dq_gfx1201_module(
-        head_dim_qk=head_dim_qk,
-        head_dim_v=head_dim_v,
-        group_size=group_size,
-        causal=causal,
-        dtype_str=dtype_str,
-        has_window_left=has_window_left,
-        has_window_right=has_window_right,
-        has_softcap=has_softcap,
-        block_m=block_m,
-        block_n=block_n,
-        waves_per_eu=waves_per_eu,
-        qdo_in_lds=qdo_in_lds,
-        has_cu_seqlens_q=has_cu_seqlens_q,
-        has_cu_seqlens_k=has_cu_seqlens_k,
-        has_seqused_q=has_seqused_q,
-        has_seqused_k=has_seqused_k,
-        score_mod=score_mod,
-        score_mod_bwd=score_mod_bwd,
-        mask_mod=mask_mod,
-        aux_tensor_specs=aux_tensor_specs,
-        aux_scalar_specs=aux_scalar_specs,
+    from ..cache_utils import get_persistent_launcher
+
+    spec_key = (
+        head_dim_qk,
+        head_dim_v,
+        group_size,
+        causal,
+        dtype_str,
+        has_window_left,
+        has_window_right,
+        has_softcap,
+        block_m,
+        block_n,
+        waves_per_eu,
+        qdo_in_lds,
+        has_cu_seqlens_q,
+        has_cu_seqlens_k,
+        has_seqused_q,
+        has_seqused_k,
+        score_mod,
+        score_mod_bwd,
+        mask_mod,
+        aux_tensor_specs,
+        aux_scalar_specs,
+    )
+    return get_persistent_launcher(
+        kernel_family="fa4_bwd_dq",
+        device_index=device_index,
+        source_files=(__file__,),
+        spec_key=spec_key,
+        disk_cacheable=(score_mod is None and score_mod_bwd is None and mask_mod is None),
+        builder_fn=lambda: build_bwd_dq_gfx1201_module(
+            head_dim_qk=head_dim_qk,
+            head_dim_v=head_dim_v,
+            group_size=group_size,
+            causal=causal,
+            dtype_str=dtype_str,
+            has_window_left=has_window_left,
+            has_window_right=has_window_right,
+            has_softcap=has_softcap,
+            block_m=block_m,
+            block_n=block_n,
+            waves_per_eu=waves_per_eu,
+            qdo_in_lds=qdo_in_lds,
+            has_cu_seqlens_q=has_cu_seqlens_q,
+            has_cu_seqlens_k=has_cu_seqlens_k,
+            has_seqused_q=has_seqused_q,
+            has_seqused_k=has_seqused_k,
+            score_mod=score_mod,
+            score_mod_bwd=score_mod_bwd,
+            mask_mod=mask_mod,
+            aux_tensor_specs=aux_tensor_specs,
+            aux_scalar_specs=aux_scalar_specs,
+        ),
     )
 
 
@@ -4238,7 +4307,7 @@ def run_fa4_bwd_gfx1201(
         raise ValueError(f"lse must be float32, got {lse.dtype!r}")
 
     dev_idx = q.device.index
-    check_gfx1201_arch(dev_idx)
+    arch = check_rdna4_arch(dev_idx)
 
     if q.stride(-1) != 1:
         q = q.contiguous()
@@ -4463,9 +4532,24 @@ def run_fa4_bwd_gfx1201(
         work = torch.zeros_like(ref, memory_format=torch.contiguous_format) if pre_zero else torch.empty_like(ref, memory_format=torch.contiguous_format)
         return work, work
 
-    cfg = bwd_config if bwd_config is not None else BwdConfig()
-    if cfg.mode not in ("auto", "two_role", "fused"):
-        raise ValueError(f"Invalid BwdConfig.mode {cfg.mode!r}")
+    from ..config import select_bwd_config
+
+    raw_cfg = bwd_config if bwd_config is not None else BwdConfig()
+    if raw_cfg.mode not in ("auto", "two_role", "fused"):
+        raise ValueError(f"Invalid BwdConfig.mode {raw_cfg.mode!r}")
+
+    cfg = select_bwd_config(
+        arch=arch,
+        dtype="bf16" if q.dtype == torch.bfloat16 else "f16",
+        head_dim_qk=head_dim_qk,
+        head_dim_v=head_dim_v,
+        causal=bool(causal or (window_size[1] == 0)),
+        seqlen_q=max_sq,
+        seqlen_kv=max_skv,
+        has_gqa=group_size > 1,
+        deterministic=deterministic,
+        override=raw_cfg,
+    )
 
     can_fuse = (
         (not deterministic)

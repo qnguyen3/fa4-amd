@@ -35,7 +35,7 @@ from ._common import (
     LN2,
     LOG2E,
     as_global_ptr,
-    check_gfx1201_arch,
+    check_rdna4_arch,
     current_raw_stream,
     ensure_flydsl_unit_stride,
     get_dummy_f32,
@@ -383,10 +383,14 @@ def build_fa4_combine_gfx1201_module(
         stream = kwargs.pop("stream", fx.Stream(None))
         run_compiled(launch_fa4_combine, *args, stream)
 
+    _launch._jit_fn = launch_fa4_combine
     return _launch
 
 
-@lru_cache(maxsize=64)
+from ..cache_utils import register_lru_cache as _register_lru_cache
+
+
+@_register_lru_cache(maxsize=64)
 def get_cached_fa4_combine_gfx1201(
     device_index: int,
     head_dim: int,
@@ -397,15 +401,32 @@ def get_cached_fa4_combine_gfx1201(
     has_cu_seqlens: bool,
     has_seqused: bool,
 ):
-    del device_index
-    return build_fa4_combine_gfx1201_module(
-        head_dim=head_dim,
-        out_dtype_str=out_dtype_str,
-        partial_dtype_str=partial_dtype_str,
-        return_lse=return_lse,
-        is_varlen=is_varlen,
-        has_cu_seqlens=has_cu_seqlens,
-        has_seqused=has_seqused,
+    from ..cache_utils import get_persistent_launcher
+
+    spec_key = (
+        head_dim,
+        out_dtype_str,
+        partial_dtype_str,
+        return_lse,
+        is_varlen,
+        has_cu_seqlens,
+        has_seqused,
+    )
+    return get_persistent_launcher(
+        kernel_family="fa4_combine",
+        device_index=device_index,
+        source_files=(__file__,),
+        spec_key=spec_key,
+        disk_cacheable=True,
+        builder_fn=lambda: build_fa4_combine_gfx1201_module(
+            head_dim=head_dim,
+            out_dtype_str=out_dtype_str,
+            partial_dtype_str=partial_dtype_str,
+            return_lse=return_lse,
+            is_varlen=is_varlen,
+            has_cu_seqlens=has_cu_seqlens,
+            has_seqused=has_seqused,
+        ),
     )
 
 
@@ -444,7 +465,7 @@ def run_fa4_combine_gfx1201(
         raise ValueError(f"Invalid lse_layout {lse_layout!r}")
 
     dev_idx = out_partial.device.index
-    check_gfx1201_arch(dev_idx)
+    check_rdna4_arch(dev_idx)
 
     if out_partial.stride(-1) != 1:
         out_partial = out_partial.contiguous()

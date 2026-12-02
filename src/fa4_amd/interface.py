@@ -11,6 +11,7 @@ from typing import Any, Callable, Optional, Tuple
 
 import torch
 
+from . import ops as _ops  # noqa: F401  # ensure torch.ops.fa4_amd.* custom ops are registered
 from .types import (
     BlockSparseTensorsTorch,
     BwdConfig,
@@ -19,6 +20,35 @@ from .types import (
     TensorwiseScales,
     create_block_sparse_tensors,
 )
+
+
+def _is_torch_compiling() -> bool:
+    compiler = getattr(torch, "compiler", None)
+    if compiler is not None and hasattr(compiler, "is_compiling"):
+        return bool(compiler.is_compiling())
+    return False
+
+
+def _pack_window_ints(window_size: Tuple[Optional[int], Optional[int]]) -> Tuple[int, int]:
+    wl, wr = window_size
+    return (-1 if wl is None else int(wl), -1 if wr is None else int(wr))
+
+
+def _pack_gqa_int(pack_gqa: Optional[bool], cfg: FwdConfig) -> int:
+    eff = pack_gqa if pack_gqa is not None else cfg.pack_gqa
+    if eff is None:
+        return -1
+    return 1 if eff else 0
+
+
+def _unpack_scales_tensors(
+    scales: Optional[Any],
+) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor]]:
+    if scales is None:
+        return None, None, None
+    if not isinstance(scales, TensorwiseScales):
+        raise TypeError(f"scales must be TensorwiseScales or None, got {type(scales).__name__}")
+    return scales.q, scales.k, scales.v
 
 
 def _resolve_config(config: Optional[Any]) -> FwdConfig:
@@ -71,6 +101,7 @@ def _dispatch_fwd(
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
     cfg = _resolve_config(config)
     eff_num_splits = cfg.num_splits if cfg.num_splits is not None else num_splits
+    eff_pack_gqa = pack_gqa if pack_gqa is not None else cfg.pack_gqa
     is_fp8 = _validate_scales_dispatch(q, scales)
 
     if is_fp8:
@@ -93,7 +124,7 @@ def _dispatch_fwd(
             learnable_sink=learnable_sink,
             softcap=softcap,
             num_splits=eff_num_splits,
-            pack_gqa=pack_gqa,
+            pack_gqa=eff_pack_gqa,
             score_mod=score_mod,
             mask_mod=mask_mod,
             aux_tensors=aux_tensors,
@@ -125,7 +156,7 @@ def _dispatch_fwd(
         learnable_sink=learnable_sink,
         softcap=softcap,
         num_splits=eff_num_splits,
-        pack_gqa=pack_gqa,
+        pack_gqa=eff_pack_gqa,
         score_mod=score_mod,
         mask_mod=mask_mod,
         aux_tensors=aux_tensors,
@@ -586,6 +617,50 @@ def flash_attn_func(
     needs_autograd = torch.is_grad_enabled() and any(
         t is not None and t.requires_grad for t in (q, k, v, learnable_sink)
     )
+    if (
+        _is_torch_compiling()
+        and score_mod is None
+        and score_mod_bwd is None
+        and mask_mod is None
+        and block_sparse_tensors is None
+        and block_sparse_tensors_bwd is None
+    ):
+        if needs_autograd and q.dtype == torch.float8_e4m3fn:
+            raise NotImplementedError(
+                "Backward pass for FP8 inputs is not supported; use bf16 or fp16 for training"
+            )
+        cfg = _resolve_config(config)
+        eff_num_splits = cfg.num_splits if cfg.num_splits is not None else num_splits
+        wl, wr = _pack_window_ints(window_size)
+        q_sc, k_sc, v_sc = _unpack_scales_tensors(scales)
+        out, lse = torch.ops.fa4_amd.flash_attn_fwd(
+            q,
+            k,
+            v,
+            softmax_scale=softmax_scale,
+            causal=causal,
+            window_left=wl,
+            window_right=wr,
+            learnable_sink=learnable_sink,
+            softcap=float(softcap),
+            num_splits=int(eff_num_splits),
+            pack_gqa=_pack_gqa_int(pack_gqa, cfg),
+            deterministic=bool(deterministic),
+            need_lse=bool(needs_autograd or return_lse),
+            return_lse=bool(return_lse),
+            q_scale=q_sc,
+            k_scale=k_sc,
+            v_scale=v_sc,
+            block_m=cfg.block_m,
+            block_n=cfg.block_n,
+            waves_per_eu=cfg.waves_per_eu,
+            rescale_threshold=cfg.rescale_threshold,
+            ex2_emu_freq=cfg.ex2_emu_freq,
+            prefetch_k=cfg.prefetch_k,
+            q_in_lds=cfg.q_in_lds,
+        )
+        return out, (lse if return_lse else None)
+
     if needs_autograd:
         out, lse = FlashAttnFunc.apply(
             q,
@@ -688,6 +763,55 @@ def flash_attn_varlen_func(
     needs_autograd = torch.is_grad_enabled() and any(
         t is not None and t.requires_grad for t in (q, k, v, learnable_sink)
     )
+    if (
+        _is_torch_compiling()
+        and score_mod is None
+        and score_mod_bwd is None
+        and mask_mod is None
+        and block_sparse_tensors is None
+    ):
+        if needs_autograd and q.dtype == torch.float8_e4m3fn:
+            raise NotImplementedError(
+                "Backward pass for FP8 inputs is not supported; use bf16 or fp16 for training"
+            )
+        cfg = _resolve_config(config)
+        eff_num_splits = cfg.num_splits if cfg.num_splits is not None else num_splits
+        wl, wr = _pack_window_ints(window_size)
+        q_sc, k_sc, v_sc = _unpack_scales_tensors(scales)
+        out, lse = torch.ops.fa4_amd.flash_attn_varlen_fwd(
+            q,
+            k,
+            v,
+            cu_seqlens_q=cu_seqlens_q,
+            cu_seqlens_k=cu_seqlens_k,
+            max_seqlen_q=max_seqlen_q,
+            max_seqlen_k=max_seqlen_k,
+            seqused_q=seqused_q,
+            seqused_k=seqused_k,
+            softmax_scale=softmax_scale,
+            causal=causal,
+            window_left=wl,
+            window_right=wr,
+            learnable_sink=learnable_sink,
+            softcap=float(softcap),
+            num_splits=int(eff_num_splits),
+            pack_gqa=_pack_gqa_int(pack_gqa, cfg),
+            deterministic=bool(deterministic),
+            need_lse=bool(needs_autograd or return_lse),
+            return_lse=bool(return_lse),
+            q_scale=q_sc,
+            k_scale=k_sc,
+            v_scale=v_sc,
+            block_m=cfg.block_m,
+            block_n=cfg.block_n,
+            waves_per_eu=cfg.waves_per_eu,
+            rescale_threshold=cfg.rescale_threshold,
+            ex2_emu_freq=cfg.ex2_emu_freq,
+            prefetch_k=cfg.prefetch_k,
+            q_in_lds=cfg.q_in_lds,
+        )
+        return out, (lse if return_lse else None)
+
     if needs_autograd:
         out, lse = FlashAttnVarlenFunc.apply(
             q,

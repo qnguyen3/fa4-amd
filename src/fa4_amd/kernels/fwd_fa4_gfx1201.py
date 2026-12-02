@@ -43,7 +43,7 @@ from ._common import (
     as_global_ptr,
     aux_scalar_to_flydsl_type,
     bounds_checked_buf_ptr,
-    check_gfx1201_arch,
+    check_rdna4_arch,
     choose_auto_num_splits,
     current_raw_stream,
     ensure_flydsl_unit_stride,
@@ -1884,10 +1884,14 @@ def build_fa4_fwd_gfx1201_module(
         stream = kwargs.pop("stream", fx.Stream(None))
         run_compiled(launch_fa4_fwd, *args, stream)
 
+    _launch._jit_fn = launch_fa4_fwd
     return _launch
 
 
-@lru_cache(maxsize=256)
+from ..cache_utils import register_lru_cache as _register_lru_cache
+
+
+@_register_lru_cache(maxsize=256)
 def get_cached_fa4_fwd_gfx1201(
     device_index: int,
     head_dim: int,
@@ -1923,40 +1927,82 @@ def get_cached_fa4_fwd_gfx1201(
     sparse_block_n: int,
     sparse_uses_kv_head: bool,
 ):
-    del device_index
-    return build_fa4_fwd_gfx1201_module(
-        head_dim=head_dim,
-        head_dim_v=head_dim_v,
-        group_size=group_size,
-        causal=causal,
-        dtype_str=dtype_str,
-        has_window_left=has_window_left,
-        has_window_right=has_window_right,
-        has_softcap=has_softcap,
-        has_sink=has_sink,
-        pack_gqa=pack_gqa,
-        return_lse=return_lse,
-        block_m=block_m,
-        block_n=block_n,
-        waves_per_eu=waves_per_eu,
-        rescale_threshold=rescale_threshold,
-        ex2_emu_freq=ex2_emu_freq,
-        prefetch_k=prefetch_k,
-        q_in_lds=q_in_lds,
-        has_cu_seqlens_q=has_cu_seqlens_q,
-        has_cu_seqlens_k=has_cu_seqlens_k,
-        has_seqused_q=has_seqused_q,
-        has_seqused_k=has_seqused_k,
-        split_kv=split_kv,
-        score_mod=score_mod,
-        mask_mod=mask_mod,
-        aux_tensor_specs=aux_tensor_specs,
-        aux_scalar_specs=aux_scalar_specs,
-        has_block_sparse=has_block_sparse,
-        has_full_blocks=has_full_blocks,
-        sparse_block_m=sparse_block_m,
-        sparse_block_n=sparse_block_n,
-        sparse_uses_kv_head=sparse_uses_kv_head,
+    from ..cache_utils import get_persistent_launcher
+
+    spec_key = (
+        head_dim,
+        head_dim_v,
+        group_size,
+        causal,
+        dtype_str,
+        has_window_left,
+        has_window_right,
+        has_softcap,
+        has_sink,
+        pack_gqa,
+        return_lse,
+        block_m,
+        block_n,
+        waves_per_eu,
+        rescale_threshold,
+        ex2_emu_freq,
+        prefetch_k,
+        q_in_lds,
+        has_cu_seqlens_q,
+        has_cu_seqlens_k,
+        has_seqused_q,
+        has_seqused_k,
+        split_kv,
+        score_mod,
+        mask_mod,
+        aux_tensor_specs,
+        aux_scalar_specs,
+        has_block_sparse,
+        has_full_blocks,
+        sparse_block_m,
+        sparse_block_n,
+        sparse_uses_kv_head,
+    )
+    return get_persistent_launcher(
+        kernel_family="fa4_fwd",
+        device_index=device_index,
+        source_files=(__file__,),
+        spec_key=spec_key,
+        disk_cacheable=(score_mod is None and mask_mod is None),
+        builder_fn=lambda: build_fa4_fwd_gfx1201_module(
+            head_dim=head_dim,
+            head_dim_v=head_dim_v,
+            group_size=group_size,
+            causal=causal,
+            dtype_str=dtype_str,
+            has_window_left=has_window_left,
+            has_window_right=has_window_right,
+            has_softcap=has_softcap,
+            has_sink=has_sink,
+            pack_gqa=pack_gqa,
+            return_lse=return_lse,
+            block_m=block_m,
+            block_n=block_n,
+            waves_per_eu=waves_per_eu,
+            rescale_threshold=rescale_threshold,
+            ex2_emu_freq=ex2_emu_freq,
+            prefetch_k=prefetch_k,
+            q_in_lds=q_in_lds,
+            has_cu_seqlens_q=has_cu_seqlens_q,
+            has_cu_seqlens_k=has_cu_seqlens_k,
+            has_seqused_q=has_seqused_q,
+            has_seqused_k=has_seqused_k,
+            split_kv=split_kv,
+            score_mod=score_mod,
+            mask_mod=mask_mod,
+            aux_tensor_specs=aux_tensor_specs,
+            aux_scalar_specs=aux_scalar_specs,
+            has_block_sparse=has_block_sparse,
+            has_full_blocks=has_full_blocks,
+            sparse_block_m=sparse_block_m,
+            sparse_block_n=sparse_block_n,
+            sparse_uses_kv_head=sparse_uses_kv_head,
+        ),
     )
 
 
@@ -2209,9 +2255,9 @@ def run_fa4_fwd_gfx1201(
     block_m: Optional[int] = None,
     block_n: Optional[int] = None,
     waves_per_eu: Optional[int] = None,
-    rescale_threshold: float = 8.0,
-    ex2_emu_freq: int = 0,
-    prefetch_k: bool = True,
+    rescale_threshold: Optional[float] = None,
+    ex2_emu_freq: Optional[int] = None,
+    prefetch_k: Optional[bool] = None,
     q_in_lds: Optional[bool] = None,
     out=None,
 ):
@@ -2230,7 +2276,7 @@ def run_fa4_fwd_gfx1201(
         raise ValueError(f"q/k/v must reside on the same device: {q.device}/{k.device}/{v.device}")
 
     dev_idx = q.device.index
-    check_gfx1201_arch(dev_idx)
+    arch = check_rdna4_arch(dev_idx)
 
     if not (q.dtype == k.dtype == v.dtype):
         raise ValueError(f"q/k/v dtypes must match: {q.dtype}/{k.dtype}/{v.dtype}")
@@ -2440,10 +2486,11 @@ def run_fa4_fwd_gfx1201(
         raise ValueError(f"softcap must be finite and >= 0, got {softcap_f}")
     has_softcap = softcap_f > 0.0
 
-    rescale_f = float(rescale_threshold)
-    if not host_math.isfinite(rescale_f) or rescale_f < 0.0:
-        raise ValueError(f"rescale_threshold must be finite and >= 0, got {rescale_f}")
-    if int(ex2_emu_freq) < 0:
+    if rescale_threshold is not None:
+        rescale_f = float(rescale_threshold)
+        if not host_math.isfinite(rescale_f) or rescale_f < 0.0:
+            raise ValueError(f"rescale_threshold must be finite and >= 0, got {rescale_f}")
+    if ex2_emu_freq is not None and int(ex2_emu_freq) < 0:
         raise ValueError(f"ex2_emu_freq must be >= 0, got {ex2_emu_freq}")
 
     # Normalize & clamp window_size=(left, right).
@@ -2504,15 +2551,10 @@ def run_fa4_fwd_gfx1201(
         aux_sf_t,
     ) = _prepare_aux_args(aux_tensors, aux_scalars, q.device)
 
+    from ..config import FwdConfig as _FwdConfig, select_fwd_config
+
     group_size = num_heads_q // num_heads_kv
-    if pack_gqa is None:
-        use_pack_gqa = (
-            group_size > 1
-            and max_seqlen_q < 512
-            and not has_bs
-        )
-    else:
-        use_pack_gqa = bool(pack_gqa) and group_size > 1
+    num_cus = get_device_num_cus(dev_idx)
 
     # Resolve Split-KV split count.
     if num_splits is None:
@@ -2522,22 +2564,41 @@ def run_fa4_fwd_gfx1201(
         if num_splits_req < 0:
             raise ValueError(f"num_splits must be >= 0 (0 = auto), got {num_splits_req}")
 
-    # Pick initial tiles (may refine once num_splits is resolved).
+    # Pick initial config (may refine once auto num_splits is resolved).
     prelim_split = num_splits_req == 0 or num_splits_req > 1
-    def_bm, def_bn, def_wpe = pick_fa4_gfx1201_tiles(
-        max_seqlen_q,
-        max_seqlen_k,
-        head_dim_qk,
-        eff_causal,
+    user_override = _FwdConfig(
+        block_m=block_m,
+        block_n=block_n,
+        waves_per_eu=waves_per_eu,
+        rescale_threshold=rescale_threshold,
+        ex2_emu_freq=ex2_emu_freq,
+        prefetch_k=prefetch_k,
+        q_in_lds=q_in_lds,
+        pack_gqa=pack_gqa,
+    )
+    sel_cfg = select_fwd_config(
+        arch=arch,
+        cu_count=num_cus,
+        dtype=dtype_str,
+        head_dim_qk=head_dim_qk,
         head_dim_v=head_dim_v,
-        has_window=has_window_left or has_window_right,
+        causal=eff_causal,
+        seqlen_q=max_seqlen_q,
+        seqlen_kv=max_seqlen_k,
+        has_gqa=group_size > 1,
         split_kv=prelim_split,
         has_block_sparse=has_bs,
         sparse_block_size=sp_block_size,
+        override=user_override,
     )
-    bm = def_bm if block_m is None else int(block_m)
-    bn = def_bn if block_n is None else int(block_n)
-    wpe = def_wpe if waves_per_eu is None else int(waves_per_eu)
+    bm = int(sel_cfg.block_m)
+    bn = int(sel_cfg.block_n)
+    wpe = int(sel_cfg.waves_per_eu)
+    if pack_gqa is None:
+        use_pack_gqa = bool(sel_cfg.pack_gqa) and (group_size > 1) and (not has_bs)
+    else:
+        use_pack_gqa = bool(pack_gqa) and group_size > 1
+
     if use_pack_gqa and has_bs:
         use_pack_gqa = (
             sp_uses_kv_head
@@ -2566,29 +2627,36 @@ def run_fa4_fwd_gfx1201(
             block_n=bn,
             pack_gqa=use_pack_gqa,
             group_size=group_size,
-            num_cus=get_device_num_cus(dev_idx),
+            num_cus=num_cus,
         )
         # Re-select non-split tiles if auto heuristic chose num_splits == 1.
         if eff_num_splits == 1 and block_m is None and block_n is None and waves_per_eu is None:
-            bm, bn, wpe = pick_fa4_gfx1201_tiles(
-                max_seqlen_q,
-                max_seqlen_k,
-                head_dim_qk,
-                eff_causal,
+            sel_cfg = select_fwd_config(
+                arch=arch,
+                cu_count=num_cus,
+                dtype=dtype_str,
+                head_dim_qk=head_dim_qk,
                 head_dim_v=head_dim_v,
-                has_window=has_window_left or has_window_right,
+                causal=eff_causal,
+                seqlen_q=max_seqlen_q,
+                seqlen_kv=max_seqlen_k,
+                has_gqa=group_size > 1,
                 split_kv=False,
                 has_block_sparse=has_bs,
                 sparse_block_size=sp_block_size,
+                override=user_override,
             )
+            bm = int(sel_cfg.block_m)
+            bn = int(sel_cfg.block_n)
+            wpe = int(sel_cfg.waves_per_eu)
     else:
         eff_num_splits = num_splits_req
 
     use_split_kv = eff_num_splits > 1
-    d_qk_pad = _pad_hdim(head_dim_qk)
-    d_v_pad = _pad_hdim(head_dim_v)
-    use_q_in_lds = (d_qk_pad + d_v_pad > 320) if q_in_lds is None else bool(q_in_lds)
-    eff_prefetch_k = bool(prefetch_k) and (not has_bs) and (not use_q_in_lds)
+    use_q_in_lds = bool(sel_cfg.q_in_lds)
+    eff_prefetch_k = bool(sel_cfg.prefetch_k) and (not has_bs) and (not use_q_in_lds)
+    rescale_f = float(sel_cfg.rescale_threshold if sel_cfg.rescale_threshold is not None else 8.0)
+    ex2_emu_freq = int(sel_cfg.ex2_emu_freq if sel_cfg.ex2_emu_freq is not None else 0)
     eff_rescale = 0.0 if (has_softcap or score_mod is not None) else rescale_f
 
     if out is None:
