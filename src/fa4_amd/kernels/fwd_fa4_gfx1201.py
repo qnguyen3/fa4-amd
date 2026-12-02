@@ -555,23 +555,28 @@ def build_fa4_fwd_gfx1201_module(
                 fx.add_offset(f32_ptr, fx.Int64(base_idx) + fx.Int64(4)), fx.make_layout(4, 1)
             ).store(hi)
 
+        def _lds_barrier():
+            """LDS-only workgroup barrier on gfx1201 (avoids L0 global_inv + s_wait_loadcnt)."""
+            rocdl.s_wait_dscnt(0)
+            rocdl.s_barrier()
+
         def _pack_half_v8(f32_vals):
             if const_expr(dtype_str == "f16"):
                 return Vec.from_elements(
                     [fx.Float32(f32_vals[j]) for j in range_constexpr(8)], fx.Float32
                 ).to(elem_dtype)
-            # Fast branchless IEEE RNE FP32 -> BF16 for gfx1201 (no v_cvt_pk_bf16_f32).
+            # Fast branchless IEEE RNE FP32 -> BF16 via v_perm_b32 on gfx1201.
             c_7fff = fx.Int32(0x7FFF)
             c_one = fx.Int32(1)
             c_16 = fx.Int32(16)
-            c_hi = fx.Int32(0xFFFF0000)
+            c_perm_hi = fx.Int32(0x07060302)
             dwords = []
             for j in range_constexpr(4):
                 b0 = fx.Float32(f32_vals[2 * j]).bitcast(fx.Int32)
                 b1 = fx.Float32(f32_vals[2 * j + 1]).bitcast(fx.Int32)
                 r0 = b0 + c_7fff + (b0.shrui(c_16) & c_one)
                 r1 = b1 + c_7fff + (b1.shrui(c_16) & c_one)
-                dwords.append(r0.shrui(c_16) | (r1 & c_hi))
+                dwords.append(fx.Int32(rocdl.perm_b32(r1, r0, c_perm_hi)))
             return Vec.from_elements(dwords, fx.Int32).bitcast(fx.BFloat16)
 
         def _exp2_poly(x):
@@ -591,11 +596,14 @@ def build_fa4_fwd_gfx1201_module(
         block_id = fx.Int64(gpu.block_idx.x)
         split_idx = fx.Int64(gpu.block_idx.y) if const_expr(SPLIT_KV) else fx.Int64(0)
         tid = fx.Int64(gpu.thread_idx.x)
-        wave_id = tid // WARP_SIZE
+        tid_i32 = fx.Int32(tid)
+        wave_id_i32 = fx.Int32(
+            rocdl.readfirstlane(fx.Int32.ir_type, tid_i32 >> fx.Int32(5))
+        )
+        wave_id = fx.Int64(wave_id_i32)
         lane = tid % WARP_SIZE
         lane16 = lane % 16
         klane = lane // 16
-        tid_i32 = fx.Int32(tid)
         lane16_i32 = fx.Int32(lane16)
         klane_i32 = fx.Int32(klane)
         wave_q_offset = wave_id * ROWS_PER_WAVE
@@ -821,10 +829,10 @@ def build_fa4_fwd_gfx1201_module(
                     ev1 = is_odd_lane.select(recv1, dw1)
                     od1 = is_odd_lane.select(dw3, recv1)
 
-                    w0 = (ev0 & c_mask_lo) | (od0 << c_shift16)
-                    w1 = ev0.shrui(c_shift16) | (od0 & c_mask_hi)
-                    w2 = (ev1 & c_mask_lo) | (od1 << c_shift16)
-                    w3 = ev1.shrui(c_shift16) | (od1 & c_mask_hi)
+                    w0 = fx.Int32(rocdl.perm_b32(od0, ev0, fx.Int32(0x05040100)))
+                    w1 = fx.Int32(rocdl.perm_b32(od0, ev0, fx.Int32(0x07060302)))
+                    w2 = fx.Int32(rocdl.perm_b32(od1, ev1, fx.Int32(0x05040100)))
+                    w3 = fx.Int32(rocdl.perm_b32(od1, ev1, fx.Int32(0x07060302)))
 
                     d_base = load_col + d_half_off
                     stagger = (load_col >> fx.Int32(3)) * fx.Int32(4)
@@ -919,10 +927,10 @@ def build_fa4_fwd_gfx1201_module(
                     ev1 = is_odd_lane.select(recv1, dw1)
                     od1 = is_odd_lane.select(dw3, recv1)
 
-                    w0 = (ev0 & c_mask_lo) | (od0 << c_shift16)
-                    w1 = ev0.shrui(c_shift16) | (od0 & c_mask_hi)
-                    w2 = (ev1 & c_mask_lo) | (od1 << c_shift16)
-                    w3 = ev1.shrui(c_shift16) | (od1 & c_mask_hi)
+                    w0 = fx.Int32(rocdl.perm_b32(od0, ev0, fx.Int32(0x05040100)))
+                    w1 = fx.Int32(rocdl.perm_b32(od0, ev0, fx.Int32(0x07060302)))
+                    w2 = fx.Int32(rocdl.perm_b32(od1, ev1, fx.Int32(0x05040100)))
+                    w3 = fx.Int32(rocdl.perm_b32(od1, ev1, fx.Int32(0x07060302)))
 
                     load_col_i32 = fx.Int32(load_col)
                     d_base = load_col_i32 + d_half_off
@@ -994,7 +1002,7 @@ def build_fa4_fwd_gfx1201_module(
                     q_b_packs.append(q_val)
 
             if const_expr(Q_IN_LDS):
-                gpu.barrier()
+                _lds_barrier()
 
             def _get_q_step(ks_val):
                 if const_expr(Q_IN_LDS):
@@ -1131,7 +1139,7 @@ def build_fa4_fwd_gfx1201_module(
                     coop_load_and_store_k_lds_streaming(kv_block_start)
                 else:
                     coop_store_k_lds(k_vecs_cur)
-                gpu.barrier()
+                _lds_barrier()
 
                 # Launch V global load asynchronously — overlaps with GEMM1 + Softmax
                 # (for Q_IN_LDS / D=256, defer & stream V load past GEMM1+Softmax -> 0 VGPR spills).
@@ -1388,14 +1396,14 @@ def build_fa4_fwd_gfx1201_module(
 
                 # If K and V share one LDS arena, ensure all waves finished GEMM1 K reads.
                 if const_expr(SHARE_KV_LDS):
-                    gpu.barrier()
+                    _lds_barrier()
 
                 # ---- Store V transposed in LDS & synchronize ----
                 if const_expr(Q_IN_LDS):
                     coop_load_and_store_v_lds_streaming(kv_block_start)
                 else:
                     coop_store_v_lds_transposed(v_vecs_cur)
-                gpu.barrier()
+                _lds_barrier()
 
                 # ---- Prefetch next K tile asynchronously (overlaps with GEMM2!) ----
                 k_vecs_next = None
@@ -1435,7 +1443,7 @@ def build_fa4_fwd_gfx1201_module(
                     o_accs = o_tmp
 
                 if const_expr(SHARE_KV_LDS):
-                    gpu.barrier()
+                    _lds_barrier()
 
                 return m_running, l_running, o_accs, k_vecs_next
 

@@ -870,3 +870,250 @@ def test_bwd_validation_guards() -> None:
     assert q_empty.grad.shape == q_empty.shape
     assert k_empty.grad.shape == k_empty.shape
     assert v_empty.grad.shape == v_empty.shape
+
+
+# ------------------------------------------------------------------------------
+# 7. Milestone 3B Fused 5-GEMM Coverage & Phase 3 Review Regressions
+# ------------------------------------------------------------------------------
+
+
+@pytest.mark.fa4
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("head_dim", [64, 72, 128])
+@pytest.mark.parametrize("causal", [False, True])
+def test_bwd_fused_mode_core_and_gqa(
+    dtype: torch.dtype, head_dim: int, causal: bool
+) -> None:
+    """Verify Milestone 3B fused 5-GEMM + atomic dQ + postprocess against FP32 eager ref."""
+    device = _require_gfx1201()
+    from fa4_amd import BwdConfig, flash_attn_bwd, flash_attn_func
+
+    torch.manual_seed(3000 + head_dim + int(causal) * 13)
+    b, sq, sk, hq, hkv = 2, 113, 129, 8, 2
+    q = torch.randn(b, sq, hq, head_dim, device=device, dtype=dtype)
+    k = torch.randn(b, sk, hkv, head_dim, device=device, dtype=dtype)
+    v = torch.randn(b, sk, hkv, head_dim, device=device, dtype=dtype)
+    dout = torch.randn(b, sq, hq, head_dim, device=device, dtype=dtype)
+
+    out, lse = flash_attn_func(q, k, v, causal=causal, return_lse=True)
+    dq, dk, dv = flash_attn_bwd(
+        q, k, v, out, dout, lse,
+        causal=causal,
+        deterministic=False,
+        bwd_config=BwdConfig(mode="fused"),
+    )
+
+    _, dq_fp32, dk_fp32, dv_fp32, _ = _eager_fwd_bwd(
+        q, k, v, dout, causal=causal, compute_dtype=torch.float32
+    )
+    _, dq_lp, dk_lp, dv_lp, _ = _eager_fwd_bwd(
+        q, k, v, dout, causal=causal, compute_dtype=dtype
+    )
+    assert_grad_close_fa4(dq, dq_fp32, dq_lp, dtype=dtype, name="fused dQ")
+    assert_grad_close_fa4(dk, dk_fp32, dk_lp, dtype=dtype, name="fused dK")
+    assert_grad_close_fa4(dv, dv_fp32, dv_lp, dtype=dtype, name="fused dV")
+
+
+@pytest.mark.fa4
+def test_bwd_fused_mode_varlen_softcap_window_sink() -> None:
+    """Verify Milestone 3B fused mode with varlen + zero-len seq + softcap + window + sink."""
+    device = _require_gfx1201()
+    from fa4_amd import BwdConfig, flash_attn_bwd, flash_attn_varlen_func
+
+    torch.manual_seed(3100)
+    dtype = torch.bfloat16
+    cu_q = torch.tensor([0, 73, 73, 214], dtype=torch.int32, device=device)
+    cu_k = torch.tensor([0, 85, 85, 226], dtype=torch.int32, device=device)
+    q = torch.randn(214, 8, 128, device=device, dtype=dtype)
+    k = torch.randn(226, 2, 128, device=device, dtype=dtype)
+    v = torch.randn(226, 2, 128, device=device, dtype=dtype)
+    dout = torch.randn_like(q)
+    sink = torch.randn(8, device=device, dtype=torch.float32)
+
+    out, lse = flash_attn_varlen_func(
+        q, k, v,
+        cu_seqlens_q=cu_q, cu_seqlens_k=cu_k,
+        causal=True, softcap=30.0, window_size=(32, 0),
+        learnable_sink=sink, return_lse=True,
+    )
+    dq_det, dk_det, dv_det, ds_det = flash_attn_bwd(
+        q, k, v, out, dout, lse,
+        cu_seqlens_q=cu_q, cu_seqlens_k=cu_k,
+        causal=True, softcap=30.0, window_size=(32, 0),
+        learnable_sink=sink, deterministic=True,
+    )
+    dq_f, dk_f, dv_f, ds_f = flash_attn_bwd(
+        q, k, v, out, dout, lse,
+        cu_seqlens_q=cu_q, cu_seqlens_k=cu_k,
+        causal=True, softcap=30.0, window_size=(32, 0),
+        learnable_sink=sink, deterministic=False,
+        bwd_config=BwdConfig(mode="fused"),
+    )
+    for name, a, b in (("dQ", dq_f, dq_det), ("dK", dk_f, dk_det), ("dV", dv_f, dv_det), ("dsink", ds_f, ds_det)):
+        assert torch.isfinite(a).all(), f"fused varlen {name} non-finite"
+        assert (a.float() - b.float()).abs().max().item() < 5e-2, f"fused varlen {name} mismatch"
+
+
+@pytest.mark.fa4
+def test_bwd_phase3_review_broadcast_lse_tails_window_and_validation() -> None:
+    """Regression suite covering all Phase 3 code-review edge cases and validation guards."""
+    device = _require_gfx1201()
+    from fa4_amd import (
+        BwdConfig,
+        FlashAttnFunc,
+        FlashAttnVarlenFunc,
+        flash_attn_bwd,
+        flash_attn_func,
+        flash_attn_varlen_func,
+    )
+
+    torch.manual_seed(3200)
+    dtype = torch.bfloat16
+
+    # 1. Broadcast 0-stride dlse from (out.sum() + lse.sum()).backward() and lse.sum().backward()
+    q = torch.randn(2, 64, 4, 64, device=device, dtype=dtype, requires_grad=True)
+    k = torch.randn(2, 64, 4, 64, device=device, dtype=dtype, requires_grad=True)
+    v = torch.randn(2, 64, 4, 64, device=device, dtype=dtype, requires_grad=True)
+    out, lse = flash_attn_func(q, k, v, causal=True, return_lse=True)
+    (out.sum() + lse.sum()).backward()
+    assert torch.isfinite(q.grad).all() and torch.isfinite(k.grad).all() and torch.isfinite(v.grad).all()
+
+    q2 = q.detach().clone().requires_grad_(True)
+    k2 = k.detach().clone().requires_grad_(True)
+    v2 = v.detach().clone().requires_grad_(True)
+    _, lse2 = flash_attn_func(q2, k2, v2, causal=True, return_lse=True)
+    lse2.sum().backward()
+    assert torch.isfinite(q2.grad).all() and (v2.grad == 0.0).all()
+
+    # 2. Non-unit-stride LSE (no stride==1 axis) + learnable_sink
+    sink = torch.randn(4, device=device, dtype=torch.float32)
+    out_s, lse_s = flash_attn_func(q.detach(), k.detach(), v.detach(), learnable_sink=sink, return_lse=True)
+    lse_strided = torch.stack([lse_s, lse_s], dim=-1)[..., 0]
+    assert 1 not in lse_strided.stride()
+    dq_s, dk_s, dv_s, ds_s = flash_attn_bwd(
+        q.detach(), k.detach(), v.detach(), out_s, out_s, lse_strided, learnable_sink=sink
+    )
+    dq_c, dk_c, dv_c, ds_c = flash_attn_bwd(
+        q.detach(), k.detach(), v.detach(), out_s, out_s, lse_s, learnable_sink=sink
+    )
+    assert torch.equal(dq_s, dq_c) and torch.equal(dk_s, dk_c) and torch.equal(ds_s, ds_c)
+
+    # 3. total_k == 0 with learnable_sink + broadcast dlse -> dsink == seqlen_q
+    cu_q0 = torch.tensor([0, 16], dtype=torch.int32, device=device)
+    cu_k0 = torch.tensor([0, 0], dtype=torch.int32, device=device)
+    q0 = torch.randn(16, 4, 64, device=device, dtype=dtype, requires_grad=True)
+    k0 = torch.empty(0, 2, 64, device=device, dtype=dtype, requires_grad=True)
+    v0 = torch.empty(0, 2, 64, device=device, dtype=dtype, requires_grad=True)
+    sink0 = torch.randn(4, device=device, dtype=torch.float32, requires_grad=True)
+    _, lse0 = flash_attn_varlen_func(
+        q0, k0, v0, cu_seqlens_q=cu_q0, cu_seqlens_k=cu_k0,
+        max_seqlen_q=16, max_seqlen_k=0, learnable_sink=sink0, return_lse=True,
+    )
+    lse0.sum().backward()
+    assert torch.allclose(sink0.grad, torch.full((4,), 16.0, device=device))
+
+    # 4. 4D max_seqlen_q < q.shape[1] and max_seqlen_k < k.shape[1] (causal & non-causal)
+    for causal_flag, mq, mk in ((False, 64, 64), (True, 64, 96)):
+        qp = torch.randn(1, 128, 4, 64, device=device, dtype=dtype, requires_grad=True)
+        kp = torch.randn(1, 128, 4, 64, device=device, dtype=dtype, requires_grad=True)
+        vp = torch.randn(1, 128, 4, 64, device=device, dtype=dtype, requires_grad=True)
+        do_p = torch.randn(1, 128, 4, 64, device=device, dtype=dtype)
+        op, _ = flash_attn_varlen_func(qp, kp, vp, max_seqlen_q=mq, max_seqlen_k=mk, causal=causal_flag)
+        op.backward(do_p)
+        qr = qp.detach()[:, :mq].clone().requires_grad_(True)
+        kr = kp.detach()[:, :mk].clone().requires_grad_(True)
+        vr = vp.detach()[:, :mk].clone().requires_grad_(True)
+        or_, _ = flash_attn_func(qr, kr, vr, causal=causal_flag)
+        or_.backward(do_p[:, :mq])
+        assert (qp.grad[:, :mq] - qr.grad).abs().max().item() < 1e-3
+        assert (kp.grad[:, :mk] - kr.grad).abs().max().item() < 1e-3
+        assert (qp.grad[:, mq:] == 0.0).all() and (kp.grad[:, mk:] == 0.0).all()
+
+    # 5. Packed varlen tail zeroing (seqused < max_seqlen < cu_diff AND cu_seqlens[-1] < total)
+    cu_v = torch.tensor([0, 300], dtype=torch.int32, device=device)
+    su_v = torch.tensor([32], dtype=torch.int32, device=device)
+    qv = torch.randn(320, 4, 64, device=device, dtype=dtype)
+    kv = torch.randn(320, 2, 64, device=device, dtype=dtype)
+    vv = torch.randn(320, 2, 64, device=device, dtype=dtype)
+    dov = torch.randn_like(qv)
+    ov, lsev = flash_attn_varlen_func(
+        qv, kv, vv, cu_seqlens_q=cu_v, cu_seqlens_k=cu_v,
+        seqused_q=su_v, seqused_k=su_v, max_seqlen_q=32, max_seqlen_k=32,
+        causal=True, return_lse=True,
+    )
+    for mode in ("two_role", "fused"):
+        dq_b = torch.full_like(qv, 7.0)
+        dk_b = torch.full_like(kv, 7.0)
+        dv_b = torch.full_like(vv, 7.0)
+        flash_attn_bwd(
+            qv, kv, vv, ov, dov, lsev,
+            cu_seqlens_q=cu_v, cu_seqlens_k=cu_v,
+            seqused_q=su_v, seqused_k=su_v,
+            max_seqlen_q=32, max_seqlen_k=32, causal=True,
+            dq=dq_b, dk=dk_b, dv=dv_b, bwd_config=BwdConfig(mode=mode),
+        )
+        assert (dq_b[32:] == 0.0).all() and (dk_b[32:] == 0.0).all() and (dv_b[32:] == 0.0).all()
+
+    # 6. INT32_MAX window_size must not overflow int32 arithmetic
+    qw = torch.randn(1, 64, 4, 64, device=device, dtype=dtype, requires_grad=True)
+    kw = torch.randn(1, 64, 4, 64, device=device, dtype=dtype, requires_grad=True)
+    vw = torch.randn(1, 64, 4, 64, device=device, dtype=dtype, requires_grad=True)
+    dow = torch.randn_like(qw)
+    ow, _ = flash_attn_func(qw, kw, vw, window_size=(2**31 - 1, 2**31 - 1))
+    ow.backward(dow)
+    qw2 = qw.detach().clone().requires_grad_(True)
+    kw2 = kw.detach().clone().requires_grad_(True)
+    vw2 = vw.detach().clone().requires_grad_(True)
+    ow2, _ = flash_attn_func(qw2, kw2, vw2)
+    ow2.backward(dow)
+    assert (qw.grad - qw2.grad).abs().max().item() < 1e-4
+
+    # 7. Non-unit-stride dq/dk/dv buffers in both two_role and fused modes
+    q_nc = torch.randn(1, 32, 4, 64, device=device, dtype=dtype)
+    o_nc, lse_nc = flash_attn_func(q_nc, q_nc, q_nc, return_lse=True)
+    dq_ref, dk_ref, dv_ref = flash_attn_bwd(q_nc, q_nc, q_nc, o_nc, o_nc, lse_nc)
+    for mode in ("two_role", "fused"):
+        dq_t = torch.empty(1, 32, 64, 4, device=device, dtype=dtype).transpose(2, 3)
+        dk_t = torch.empty(1, 32, 64, 4, device=device, dtype=dtype).transpose(2, 3)
+        dv_t = torch.empty(1, 32, 64, 4, device=device, dtype=dtype).transpose(2, 3)
+        dq_o, dk_o, dv_o = flash_attn_bwd(
+            q_nc, q_nc, q_nc, o_nc, o_nc, lse_nc,
+            dq=dq_t, dk=dk_t, dv=dv_t, bwd_config=BwdConfig(mode=mode),
+        )
+        assert dq_o is dq_t and dk_o is dk_t and dv_o is dv_t
+        assert (dq_o.float() - dq_ref.float()).abs().max().item() < 5e-2
+        assert (dk_o.float() - dk_ref.float()).abs().max().item() < 5e-2
+        assert (dv_o.float() - dv_ref.float()).abs().max().item() < 5e-2
+
+    # 8. Partial requires_grad skipping (D=128 & D=256)
+    for d in (128, 256):
+        qa0 = torch.randn(1, 48, 4, d, device=device, dtype=dtype)
+        ka0 = torch.randn(1, 48, 2, d, device=device, dtype=dtype)
+        va0 = torch.randn(1, 48, 2, d, device=device, dtype=dtype)
+        sa0 = torch.randn(4, device=device, dtype=torch.float32)
+        doa = torch.randn_like(qa0)
+        qaf, kaf, vaf, saf = [t.clone().requires_grad_(True) for t in (qa0, ka0, va0, sa0)]
+        oaf, _ = flash_attn_func(qaf, kaf, vaf, causal=True, learnable_sink=saf)
+        oaf.backward(doa)
+        for flags in ((True, False, False, False), (False, True, False, False), (False, False, True, False), (False, False, False, True)):
+            qat, kat, vat, sat = [t.clone().requires_grad_(f) for t, f in zip((qa0, ka0, va0, sa0), flags)]
+            oat, _ = flash_attn_func(qat, kat, vat, causal=True, learnable_sink=sat)
+            oat.backward(doa)
+            for got, ref, f in zip((qat.grad, kat.grad, vat.grad, sat.grad), (qaf.grad, kaf.grad, vaf.grad, saf.grad), flags):
+                assert torch.equal(got, ref) if f else (got is None)
+
+    # 9. Direct FlashAttnFunc / FlashAttnVarlenFunc guards & BwdConfig validation
+    with pytest.raises(NotImplementedError):
+        FlashAttnFunc.apply(q_nc.clone().requires_grad_(True), q_nc, q_nc, q_nc)
+    with pytest.raises(NotImplementedError):
+        FlashAttnVarlenFunc.apply(q_nc.clone().requires_grad_(True), q_nc, q_nc, q_nc)
+    with pytest.raises(TypeError, match="BwdConfig"):
+        flash_attn_bwd(q_nc, q_nc, q_nc, o_nc, o_nc, lse_nc, bwd_config="bad")
+    with pytest.raises(ValueError, match="exceeds"):
+        q128 = torch.randn(1, 64, 4, 128, device=device, dtype=dtype)
+        o128, lse128 = flash_attn_func(q128, q128, q128, return_lse=True)
+        flash_attn_bwd(q128, q128, q128, o128, o128, lse128, bwd_config=BwdConfig(mode="two_role", block_n=64, block_m=64))
+    with pytest.raises(ValueError, match="lse shape"):
+        flash_attn_bwd(q_nc, q_nc, q_nc, o_nc, o_nc, lse_nc[..., :16])
+    with pytest.raises(ValueError, match="softmax_scale"):
+        flash_attn_bwd(q_nc, q_nc, q_nc, o_nc, o_nc, lse_nc, softmax_scale=-1.0)

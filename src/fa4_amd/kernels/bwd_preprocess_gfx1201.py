@@ -26,6 +26,7 @@ from ._common import (
     as_global_ptr,
     check_gfx1201_arch,
     current_raw_stream,
+    ensure_flydsl_unit_stride,
     get_dummy_f32,
     get_dummy_i32,
     run_compiled,
@@ -158,7 +159,9 @@ def build_bwd_preprocess_gfx1201_module(
             seq_end = fx.Int64(fx.ptr_load(cu_ptr + (batch_idx + fx.Int64(1))))
             seq_phys = seq_end - seq_start
             if const_expr(has_seqused_q):
-                seq_used = fx.Int64(fx.ptr_load(su_ptr + batch_idx))
+                raw_used = fx.Int64(fx.ptr_load(su_ptr + batch_idx))
+                nonneg_used = (raw_used > fx.Int64(0)).select(raw_used, fx.Int64(0))
+                seq_used = (nonneg_used < seq_phys).select(nonneg_used, seq_phys)
             else:
                 seq_used = seq_phys
             b_coord = fx.Int64(0)
@@ -167,7 +170,9 @@ def build_bwd_preprocess_gfx1201_module(
             seq_start = fx.Int64(0)
             seq_phys = max_sq_i64
             if const_expr(has_seqused_q):
-                seq_used = fx.Int64(fx.ptr_load(su_ptr + batch_idx))
+                raw_used = fx.Int64(fx.ptr_load(su_ptr + batch_idx))
+                nonneg_used = (raw_used > fx.Int64(0)).select(raw_used, fx.Int64(0))
+                seq_used = (nonneg_used < seq_phys).select(nonneg_used, seq_phys)
             else:
                 seq_used = max_sq_i64
             b_coord = batch_idx
@@ -197,77 +202,34 @@ def build_bwd_preprocess_gfx1201_module(
                     for ci in range_constexpr(ITERS_V):
                         chunk_idx = lane + fx.Int64(ci * SUB_LANES)
                         d_off = chunk_idx * fx.Int64(VEC_V)
-                        if const_expr(NEEDS_V_GUARD):
-                            if chunk_idx < fx.Int64(NUM_CHUNKS_V):
-                                ov_list.append(
-                                    Vec(
-                                        fx.make_view(
-                                            fx.add_offset(o_ptr, o_rb + d_off),
-                                            fx.make_layout(VEC_V, 1),
-                                        ).load()
-                                    )
-                                )
-                                dov_list.append(
-                                    Vec(
-                                        fx.make_view(
-                                            fx.add_offset(do_ptr, do_rb + d_off),
-                                            fx.make_layout(VEC_V, 1),
-                                        ).load()
-                                    )
-                                )
-                        else:
-                            ov_list.append(
-                                Vec(
-                                    fx.make_view(
-                                        fx.add_offset(o_ptr, o_rb + d_off),
-                                        fx.make_layout(VEC_V, 1),
-                                    ).load()
-                                )
+                        ov_list.append(
+                            Vec(
+                                fx.make_view(
+                                    fx.add_offset(o_ptr, o_rb + d_off),
+                                    fx.make_layout(VEC_V, 1),
+                                ).load()
                             )
-                            dov_list.append(
-                                Vec(
-                                    fx.make_view(
-                                        fx.add_offset(do_ptr, do_rb + d_off),
-                                        fx.make_layout(VEC_V, 1),
-                                    ).load()
-                                )
+                        )
+                        dov_list.append(
+                            Vec(
+                                fx.make_view(
+                                    fx.add_offset(do_ptr, do_rb + d_off),
+                                    fx.make_layout(VEC_V, 1),
+                                ).load()
                             )
+                        )
                     o_vecs.append(ov_list)
                     do_vecs.append(dov_list)
 
                 accs = []
                 for r in range_constexpr(ROWS_PER_THREAD):
                     acc = c_zero_f
-                    if const_expr(not NEEDS_V_GUARD):
-                        for ci in range_constexpr(ITERS_V):
-                            ov = o_vecs[r][ci].to(fx.Float32)
-                            dov = do_vecs[r][ci].to(fx.Float32)
-                            prod = ov * dov
-                            for j in range_constexpr(VEC_V):
-                                acc = acc + prod[j]
-                    else:
-                        q_coord = seq_start + q_base_r + fx.Int64(r)
-                        o_rb = o_bh_base + q_coord * stride_os
-                        do_rb = do_bh_base + q_coord * stride_dos
-                        for ci in range_constexpr(ITERS_V):
-                            chunk_idx = lane + fx.Int64(ci * SUB_LANES)
-                            d_off = chunk_idx * fx.Int64(VEC_V)
-                            if chunk_idx < fx.Int64(NUM_CHUNKS_V):
-                                ov = Vec(
-                                    fx.make_view(
-                                        fx.add_offset(o_ptr, o_rb + d_off),
-                                        fx.make_layout(VEC_V, 1),
-                                    ).load()
-                                ).to(fx.Float32)
-                                dov = Vec(
-                                    fx.make_view(
-                                        fx.add_offset(do_ptr, do_rb + d_off),
-                                        fx.make_layout(VEC_V, 1),
-                                    ).load()
-                                ).to(fx.Float32)
-                                prod = ov * dov
-                                for j in range_constexpr(VEC_V):
-                                    acc = acc + prod[j]
+                    for ci in range_constexpr(ITERS_V):
+                        ov = o_vecs[r][ci].to(fx.Float32)
+                        dov = do_vecs[r][ci].to(fx.Float32)
+                        prod = ov * dov
+                        for j in range_constexpr(VEC_V):
+                            acc = acc + prod[j]
                     for shift in range_constexpr(REDUCE_STEPS):
                         delta = fx.Int32((SUB_LANES >> 1) >> shift)
                         acc = acc + fx.Float32(acc).shuffle_xor(delta, w32)
@@ -618,17 +580,22 @@ def build_bwd_dsink_reduce_gfx1201_module(
 
             if const_expr(has_cu_seqlens_q):
                 seq_start = fx.Int64(fx.ptr_load(cu_ptr + batch_idx))
+                seq_end = fx.Int64(fx.ptr_load(cu_ptr + (batch_idx + fx.Int64(1))))
+                seq_phys = seq_end - seq_start
                 if const_expr(has_seqused_q):
-                    seq_len = fx.Int64(fx.ptr_load(su_ptr + batch_idx))
+                    raw_used = fx.Int64(fx.ptr_load(su_ptr + batch_idx))
+                    nonneg_used = (raw_used > fx.Int64(0)).select(raw_used, fx.Int64(0))
+                    seq_len = (nonneg_used < seq_phys).select(nonneg_used, seq_phys)
                 else:
-                    seq_end = fx.Int64(fx.ptr_load(cu_ptr + (batch_idx + fx.Int64(1))))
-                    seq_len = seq_end - seq_start
+                    seq_len = seq_phys
                 active = q_local < seq_len
                 q_coord = seq_start + q_local
                 b_coord = fx.Int64(0)
             else:
                 if const_expr(has_seqused_q):
-                    seq_len = fx.Int64(fx.ptr_load(su_ptr + batch_idx))
+                    raw_used = fx.Int64(fx.ptr_load(su_ptr + batch_idx))
+                    nonneg_used = (raw_used > fx.Int64(0)).select(raw_used, fx.Int64(0))
+                    seq_len = (nonneg_used < max_sq_i64).select(nonneg_used, max_sq_i64)
                     active = q_local < seq_len
                 else:
                     active = q_local < max_sq_i64
@@ -788,6 +755,12 @@ def run_bwd_preprocess_gfx1201(
     if do.stride(-1) != 1:
         do = do.contiguous()
 
+    lse_dl, lse_strides = ensure_flydsl_unit_stride(lse)
+    if dlse is not None:
+        dlse_dl, dlse_strides = ensure_flydsl_unit_stride(dlse)
+    else:
+        dlse_dl, dlse_strides = None, None
+
     if is_cu_q:
         total_q, num_heads_q, head_dim_v = o.shape
         batch_size = int(cu_seqlens_q.shape[0]) - 1
@@ -795,12 +768,12 @@ def run_bwd_preprocess_gfx1201(
         d_buf = torch.zeros((num_heads_q, total_q), dtype=torch.float32, device=o.device)
         stride_ob, stride_os, stride_oh = 0, o.stride(0), o.stride(1)
         stride_dob, stride_dos, stride_doh = 0, do.stride(0), do.stride(1)
-        stride_lse_b, stride_lse_h, stride_lse_s = 0, lse.stride(0), lse.stride(1)
-        if dlse is not None:
+        stride_lse_b, stride_lse_h, stride_lse_s = 0, lse_strides[0], lse_strides[1]
+        if dlse_dl is not None:
             stride_dlse_b, stride_dlse_h, stride_dlse_s = (
                 0,
-                dlse.stride(0),
-                dlse.stride(1),
+                dlse_strides[0],
+                dlse_strides[1],
             )
         else:
             stride_dlse_b = stride_dlse_h = stride_dlse_s = 0
@@ -813,23 +786,29 @@ def run_bwd_preprocess_gfx1201(
         else:
             stride_dqa_b = stride_dqa_s = stride_dqa_h = 0
     else:
-        batch_size, max_sq, num_heads_q, head_dim_v = o.shape
-        total_q = max_sq
-        d_buf = torch.empty(
-            (batch_size, num_heads_q, max_sq), dtype=torch.float32, device=o.device
-        )
+        batch_size, phys_sq, num_heads_q, head_dim_v = o.shape
+        max_sq = phys_sq if max_seqlen_q is None else min(int(max_seqlen_q), phys_sq)
+        total_q = phys_sq
+        if max_sq < phys_sq:
+            d_buf = torch.zeros(
+                (batch_size, num_heads_q, phys_sq), dtype=torch.float32, device=o.device
+            )
+        else:
+            d_buf = torch.empty(
+                (batch_size, num_heads_q, phys_sq), dtype=torch.float32, device=o.device
+            )
         stride_ob, stride_os, stride_oh = o.stride(0), o.stride(1), o.stride(2)
         stride_dob, stride_dos, stride_doh = do.stride(0), do.stride(1), do.stride(2)
         stride_lse_b, stride_lse_h, stride_lse_s = (
-            lse.stride(0),
-            lse.stride(1),
-            lse.stride(2),
+            lse_strides[0],
+            lse_strides[1],
+            lse_strides[2],
         )
-        if dlse is not None:
+        if dlse_dl is not None:
             stride_dlse_b, stride_dlse_h, stride_dlse_s = (
-                dlse.stride(0),
-                dlse.stride(1),
-                dlse.stride(2),
+                dlse_strides[0],
+                dlse_strides[1],
+                dlse_strides[2],
             )
         else:
             stride_dlse_b = stride_dlse_h = stride_dlse_s = 0
@@ -839,6 +818,8 @@ def run_bwd_preprocess_gfx1201(
                 dq_accum.stride(1),
                 dq_accum.stride(2),
             )
+            if max_sq < phys_sq:
+                dq_accum[:, max_sq:].zero_()
         else:
             stride_dqa_b = stride_dqa_s = stride_dqa_h = 0
 
@@ -852,7 +833,7 @@ def run_bwd_preprocess_gfx1201(
     dummy_i32 = get_dummy_i32(o.device)
     cu_arg = cu_seqlens_q.contiguous() if is_cu_q else dummy_i32
     su_arg = seqused_q.contiguous() if is_su_q else dummy_i32
-    dlse_arg = dlse if dlse is not None else dummy_f32
+    dlse_arg = dlse_dl if dlse_dl is not None else dummy_f32
     dqa_arg = dq_accum if dq_accum is not None else dummy_f32
 
     stream = fx.Stream(current_raw_stream(dev_idx))
@@ -862,7 +843,7 @@ def run_bwd_preprocess_gfx1201(
         int(head_dim_qk),
         dtype_str,
         dq_accum is not None,
-        dlse is not None,
+        dlse_dl is not None,
         is_cu_q,
         is_su_q,
     )
@@ -905,7 +886,7 @@ def run_bwd_preprocess_gfx1201(
         )
         dsink_launcher(
             d_buf,
-            lse,
+            lse_dl,
             sink_contig,
             dsink,
             cu_arg,

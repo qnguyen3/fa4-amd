@@ -55,16 +55,22 @@ def build_bwd_postprocess_gfx1201_module(
     out_numeric = _fly_dtype(out_dtype_str)
 
     WARP_SIZE = 32
-    ROWS_PER_WG = 4
-    BLOCK_SIZE = ROWS_PER_WG * WARP_SIZE
+    NUM_WAVES = 4
+    BLOCK_SIZE = NUM_WAVES * WARP_SIZE
 
     VEC = 4 if (head_dim_qk % 4 == 0) else 1
     NUM_CHUNKS = head_dim_qk // VEC
-    ITERS = (NUM_CHUNKS + WARP_SIZE - 1) // WARP_SIZE
-    NEEDS_GUARD = (ITERS * WARP_SIZE) != NUM_CHUNKS
+    SUB_LANES = 32
+    if VEC == 4 and NUM_CHUNKS <= 8:
+        SUB_LANES = 8
+    elif VEC == 4 and NUM_CHUNKS <= 16:
+        SUB_LANES = 16
+    ITERS = (NUM_CHUNKS + SUB_LANES - 1) // SUB_LANES
+    NEEDS_GUARD = (ITERS * SUB_LANES) != NUM_CHUNKS
+    ROWS_PER_WG = BLOCK_SIZE // SUB_LANES
 
     kernel_tag = (
-        f"fa4_bwd_post_gfx1201_{out_dtype_str}_d{head_dim_qk}"
+        f"fa4_bwd_post_gfx1201_{out_dtype_str}_d{head_dim_qk}_sl{SUB_LANES}"
         f"_cu{int(has_cu_seqlens_q)}_su{int(has_seqused_q)}"
     )
 
@@ -91,27 +97,24 @@ def build_bwd_postprocess_gfx1201_module(
         su_ptr = as_global_ptr(SEQUSED_Q, fx.Int32)
 
         tid = fx.Int64(gpu.thread_idx.x)
-        bid = fx.Int64(gpu.block_idx.x)
-        wave_id = tid // fx.Int64(WARP_SIZE)
-        lane = tid % fx.Int64(WARP_SIZE)
+        head_idx = fx.Int64(gpu.block_idx.x)
+        q_tile_idx = fx.Int64(gpu.block_idx.y)
+        batch_idx = fx.Int64(gpu.block_idx.z)
 
-        row_linear = bid * fx.Int64(ROWS_PER_WG) + wave_id
-        num_heads_i64 = fx.Int64(num_heads_q)
+        row_in_wg = tid // fx.Int64(SUB_LANES)
+        lane = tid % fx.Int64(SUB_LANES)
+        q_local = q_tile_idx * fx.Int64(ROWS_PER_WG) + row_in_wg
         max_sq_i64 = fx.Int64(max_seqlen_q)
-        total_rows = fx.Int64(batch_size) * max_sq_i64 * num_heads_i64
 
-        if row_linear < total_rows:
-            q_local = row_linear % max_sq_i64
-            bh = row_linear // max_sq_i64
-            head_idx = bh % num_heads_i64
-            batch_idx = bh // num_heads_i64
-
+        if q_local < max_sq_i64:
             if const_expr(has_cu_seqlens_q):
                 seq_start = fx.Int64(fx.ptr_load(cu_ptr + batch_idx))
                 seq_end = fx.Int64(fx.ptr_load(cu_ptr + (batch_idx + fx.Int64(1))))
                 seq_phys = seq_end - seq_start
                 if const_expr(has_seqused_q):
-                    seq_used = fx.Int64(fx.ptr_load(su_ptr + batch_idx))
+                    raw_used = fx.Int64(fx.ptr_load(su_ptr + batch_idx))
+                    nonneg_used = (raw_used > fx.Int64(0)).select(raw_used, fx.Int64(0))
+                    seq_used = (nonneg_used < seq_phys).select(nonneg_used, seq_phys)
                 else:
                     seq_used = seq_phys
                 in_phys = q_local < seq_phys
@@ -120,7 +123,9 @@ def build_bwd_postprocess_gfx1201_module(
                 b_coord = fx.Int64(0)
             else:
                 if const_expr(has_seqused_q):
-                    seq_used = fx.Int64(fx.ptr_load(su_ptr + batch_idx))
+                    raw_used = fx.Int64(fx.ptr_load(su_ptr + batch_idx))
+                    nonneg_used = (raw_used > fx.Int64(0)).select(raw_used, fx.Int64(0))
+                    seq_used = (nonneg_used < max_sq_i64).select(nonneg_used, max_sq_i64)
                     in_active = q_local < seq_used
                 else:
                     in_active = q_local < max_sq_i64
@@ -149,7 +154,7 @@ def build_bwd_postprocess_gfx1201_module(
                     zero_out = out_numeric(0.0)
 
                 for ci in range_constexpr(ITERS):
-                    chunk_idx = lane + fx.Int64(ci * WARP_SIZE)
+                    chunk_idx = lane + fx.Int64(ci * SUB_LANES)
                     d_off = chunk_idx * fx.Int64(VEC)
                     if const_expr(NEEDS_GUARD):
                         if chunk_idx < fx.Int64(NUM_CHUNKS):
@@ -231,10 +236,9 @@ def build_bwd_postprocess_gfx1201_module(
         sm_scale: fx.Float32,
         stream: fx.Stream = fx.Stream(None),  # noqa: B008
     ):
-        total_rows = (
-            fx.Uint64(batch_size) * fx.Uint64(num_heads_q) * fx.Uint64(max_seqlen_q)
+        grid_q = (fx.Uint64(max_seqlen_q) + fx.Uint64(ROWS_PER_WG - 1)) // fx.Uint64(
+            ROWS_PER_WG
         )
-        grid_x = (total_rows + fx.Uint64(ROWS_PER_WG - 1)) // fx.Uint64(ROWS_PER_WG)
         bwd_postprocess_kernel._func.__name__ = kernel_tag
         kernel_attrs = {
             "rocdl.flat_work_group_size": f"{BLOCK_SIZE},{BLOCK_SIZE}",
@@ -256,7 +260,11 @@ def build_bwd_postprocess_gfx1201_module(
             sm_scale,
             value_attrs=kernel_attrs,
         )
-        launcher.launch(grid=(grid_x, 1, 1), block=(BLOCK_SIZE, 1, 1), stream=stream)
+        launcher.launch(
+            grid=(fx.Uint64(num_heads_q), grid_q, fx.Uint64(batch_size)),
+            block=(BLOCK_SIZE, 1, 1),
+            stream=stream,
+        )
 
     def _launch(*args, **kwargs):
         stream = kwargs.pop("stream", fx.Stream(None))
@@ -292,15 +300,20 @@ def run_bwd_postprocess_gfx1201(
     max_seqlen_q: Optional[int] = None,
 ):
     """Run Stage-3 backward postprocess: ``dq_out = cast(dq_accum * softmax_scale)``."""
+    import torch
+
     dev_idx = dq_accum.device.index
     check_gfx1201_arch(dev_idx)
 
     is_cu_q = cu_seqlens_q is not None
     is_su_q = seqused_q is not None
     out_dtype_str = _dtype_str(dq_out.dtype)
+    if dq_accum.stride(-1) != 1:
+        dq_accum = dq_accum.contiguous()
+    dq_work = dq_out if dq_out.stride(-1) == 1 else torch.empty_like(dq_out, memory_format=torch.contiguous_format)
 
     if is_cu_q:
-        total_q, num_heads_q, head_dim_qk = dq_out.shape
+        total_q, num_heads_q, head_dim_qk = dq_work.shape
         batch_size = int(cu_seqlens_q.shape[0]) - 1
         max_sq = int(max_seqlen_q) if max_seqlen_q is not None else int(total_q)
         stride_dqa_b, stride_dqa_s, stride_dqa_h = (
@@ -308,22 +321,27 @@ def run_bwd_postprocess_gfx1201(
             dq_accum.stride(0),
             dq_accum.stride(1),
         )
-        stride_dq_b, stride_dq_s, stride_dq_h = 0, dq_out.stride(0), dq_out.stride(1)
+        stride_dq_b, stride_dq_s, stride_dq_h = 0, dq_work.stride(0), dq_work.stride(1)
     else:
-        batch_size, max_sq, num_heads_q, head_dim_qk = dq_out.shape
-        total_q = max_sq
+        batch_size, phys_sq, num_heads_q, head_dim_qk = dq_work.shape
+        max_sq = phys_sq if max_seqlen_q is None else min(int(max_seqlen_q), phys_sq)
+        total_q = phys_sq
+        if max_sq < phys_sq:
+            dq_work[:, max_sq:].zero_()
         stride_dqa_b, stride_dqa_s, stride_dqa_h = (
             dq_accum.stride(0),
             dq_accum.stride(1),
             dq_accum.stride(2),
         )
         stride_dq_b, stride_dq_s, stride_dq_h = (
-            dq_out.stride(0),
-            dq_out.stride(1),
-            dq_out.stride(2),
+            dq_work.stride(0),
+            dq_work.stride(1),
+            dq_work.stride(2),
         )
 
     if batch_size == 0 or max_sq == 0 or total_q == 0 or num_heads_q == 0:
+        if dq_work is not dq_out:
+            dq_out.copy_(dq_work)
         return dq_out
 
     dummy_i32 = get_dummy_i32(dq_accum.device)
@@ -340,7 +358,7 @@ def run_bwd_postprocess_gfx1201(
     )
     launcher(
         dq_accum,
-        dq_out,
+        dq_work,
         cu_arg,
         su_arg,
         int(batch_size),
@@ -355,4 +373,6 @@ def run_bwd_postprocess_gfx1201(
         float(softmax_scale),
         stream=stream,
     )
+    if dq_work is not dq_out:
+        dq_out.copy_(dq_work)
     return dq_out

@@ -247,7 +247,14 @@ class FlashAttnFunc(torch.autograd.Function):
         config: Optional[Any] = None,
         scales: Optional[Any] = None,
     ):
-        del qv, gather_kv_indices, gather_bwd_recompute_p, gather_bwd_token_chunk
+        if qv is not None:
+            raise NotImplementedError("MLA absorbed qv is not yet implemented on gfx1201")
+        if (
+            gather_kv_indices is not None
+            or gather_bwd_recompute_p
+            or gather_bwd_token_chunk is not None
+        ):
+            raise NotImplementedError("Sparse top-k KV gather is not yet implemented on gfx1201")
         if q.dtype == torch.float8_e4m3fn:
             raise NotImplementedError(
                 "Backward pass for FP8 inputs is not supported; use bf16 or fp16 for training"
@@ -303,6 +310,11 @@ class FlashAttnFunc(torch.autograd.Function):
         if dout is None:
             dout = torch.zeros_like(out)
 
+        needs_dq = bool(ctx.needs_input_grad[0])
+        needs_dk = bool(ctx.needs_input_grad[1])
+        needs_dv = bool(ctx.needs_input_grad[2])
+        needs_dsink = learnable_sink is not None and bool(ctx.needs_input_grad[8])
+
         from .kernels.bwd_fa4_gfx1201 import run_fa4_bwd_gfx1201
 
         dq, dk, dv, dsink = run_fa4_bwd_gfx1201(
@@ -316,7 +328,7 @@ class FlashAttnFunc(torch.autograd.Function):
             softmax_scale=ctx.softmax_scale,
             causal=ctx.causal,
             window_size=ctx.window_size,
-            learnable_sink=learnable_sink,
+            learnable_sink=learnable_sink if needs_dsink else None,
             softcap=ctx.softcap,
             deterministic=ctx.deterministic,
             score_mod=ctx.score_mod,
@@ -324,17 +336,20 @@ class FlashAttnFunc(torch.autograd.Function):
             mask_mod=ctx.mask_mod,
             aux_tensors=aux_tensors,
             aux_scalars=ctx.aux_scalars,
+            compute_dq=needs_dq,
+            compute_dk=needs_dk,
+            compute_dv=needs_dv,
         )
         return (
-            dq if ctx.needs_input_grad[0] else None,
-            dk if ctx.needs_input_grad[1] else None,
-            dv if ctx.needs_input_grad[2] else None,
+            dq if needs_dq else None,
+            dk if needs_dk else None,
+            dv if needs_dv else None,
             None,
             None,
             None,
             None,
             None,
-            dsink if (learnable_sink is not None and ctx.needs_input_grad[8]) else None,
+            dsink if needs_dsink else None,
             *((None,) * 16),
         )
 
@@ -381,17 +396,19 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
         config: Optional[Any] = None,
         scales: Optional[TensorwiseScales] = None,
     ):
-        del (
-            qv,
-            min_seqlen_k,
-            gather_kv_indices,
-            page_table,
-            scheduler_metadata,
-            seqlen_k_per_split,
-            disable_scheduler_metadata,
-            gather_bwd_recompute_p,
-            gather_bwd_token_chunk,
-        )
+        if qv is not None:
+            raise NotImplementedError("MLA absorbed qv is not yet implemented on gfx1201")
+        if (
+            gather_kv_indices is not None
+            or gather_bwd_recompute_p
+            or gather_bwd_token_chunk is not None
+        ):
+            raise NotImplementedError("Sparse top-k KV gather is not yet implemented on gfx1201")
+        if page_table is not None:
+            raise NotImplementedError("Paged KV (page_table) is not yet implemented on gfx1201")
+        if scheduler_metadata is not None or seqlen_k_per_split is not None:
+            raise NotImplementedError("Custom scheduler_metadata / seqlen_k_per_split not supported")
+        del min_seqlen_k, disable_scheduler_metadata
         if q.dtype == torch.float8_e4m3fn:
             raise NotImplementedError(
                 "Backward pass for FP8 inputs is not supported; use bf16 or fp16 for training"
@@ -479,6 +496,11 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
         if dout is None:
             dout = torch.zeros_like(out)
 
+        needs_dq = bool(ctx.needs_input_grad[0])
+        needs_dk = bool(ctx.needs_input_grad[1])
+        needs_dv = bool(ctx.needs_input_grad[2])
+        needs_dsink = learnable_sink is not None and bool(ctx.needs_input_grad[16])
+
         from .kernels.bwd_fa4_gfx1201 import run_fa4_bwd_gfx1201
 
         dq, dk, dv, dsink = run_fa4_bwd_gfx1201(
@@ -492,7 +514,7 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
             softmax_scale=ctx.softmax_scale,
             causal=ctx.causal,
             window_size=ctx.window_size,
-            learnable_sink=learnable_sink,
+            learnable_sink=learnable_sink if needs_dsink else None,
             softcap=ctx.softcap,
             deterministic=ctx.deterministic,
             cu_seqlens_q=cu_seqlens_q,
@@ -506,13 +528,16 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
             mask_mod=ctx.mask_mod,
             aux_tensors=aux_tensors,
             aux_scalars=ctx.aux_scalars,
+            compute_dq=needs_dq,
+            compute_dk=needs_dk,
+            compute_dv=needs_dv,
         )
         return (
-            dq if ctx.needs_input_grad[0] else None,
-            dk if ctx.needs_input_grad[1] else None,
-            dv if ctx.needs_input_grad[2] else None,
+            dq if needs_dq else None,
+            dk if needs_dk else None,
+            dv if needs_dv else None,
             *((None,) * 13),
-            dsink if (learnable_sink is not None and ctx.needs_input_grad[16]) else None,
+            dsink if needs_dsink else None,
             *((None,) * 18),
         )
 
