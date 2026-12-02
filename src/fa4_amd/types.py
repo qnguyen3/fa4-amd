@@ -29,6 +29,16 @@ class FwdConfig:
     num_splits: Optional[int] = None
 
 
+@dataclass(frozen=True)
+class BwdConfig:
+    """Optional tuning overrides for ``fa4_amd`` backward attention kernels."""
+
+    mode: str = "auto"  # "auto" | "two_role" | "fused"
+    block_m: Optional[int] = None
+    block_n: Optional[int] = None
+    waves_per_eu: Optional[int] = None
+
+
 class TensorwiseScales(NamedTuple):
     """FP8 dequantization scales: FP32 per ``(batch, kv_head)`` (or scalar) for Q, K, V.
 

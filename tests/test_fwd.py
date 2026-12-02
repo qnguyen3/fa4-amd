@@ -822,13 +822,13 @@ def test_fa4_fwd_input_validation_and_phase2_guards() -> None:
     with pytest.raises(TypeError, match="FwdConfig"):
         flash_attn_func(q, k, v, config="invalid")
 
-    # Autograd guard when grad is enabled, allowed under torch.no_grad().
+    # Autograd is supported in Phase 3; torch.no_grad() skips autograd graph.
     q_grad = q.clone().requires_grad_(True)
-    with pytest.raises(NotImplementedError, match="Phase 3"):
-        flash_attn_func(q_grad, k, v)
+    out_ag, _ = flash_attn_func(q_grad, k, v)
+    assert out_ag.requires_grad and out_ag.shape == q_grad.shape
     with torch.no_grad():
         out_ng, _ = flash_attn_func(q_grad, k, v)
-        assert out_ng.shape == q_grad.shape
+        assert (not out_ng.requires_grad) and out_ng.shape == q_grad.shape
 
     # 32-bit V# descriptor byte-span guard (> 2 GiB per (batch, kv_head) slice).
     k_huge = torch.empty((1, 262145, 32, 128), dtype=torch.bfloat16, device=device)
@@ -838,11 +838,10 @@ def test_fa4_fwd_input_validation_and_phase2_guards() -> None:
     finally:
         del k_huge
 
-    # Unimplemented / Phase 3 kwargs must raise explicit NotImplementedError.
+    # Unimplemented kwargs must raise explicit NotImplementedError.
     for kw in [
         dict(qv=q),
         dict(gather_kv_indices=torch.zeros(1, 64, 16, dtype=torch.int32, device=device)),
-        dict(score_mod_bwd=lambda s, *a: s),
         dict(block_sparse_tensors_bwd=object()),
     ]:
         with pytest.raises(NotImplementedError):

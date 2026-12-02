@@ -1,0 +1,358 @@
+# SPDX-License-Identifier: MIT
+"""FlashAttention-4 backward Stage 3 postprocess kernel for AMD RDNA 4 (gfx1201).
+
+Scales the FP32 atomic ``dQ_accum`` buffer by ``softmax_scale`` and converts to
+the target query dtype (``bf16`` or ``fp16``):
+    dQ[b, i, h, d] = cast(dQ_accum[b, i, h, d] * sm_scale)
+
+Inactive padded tail rows (when ``seqused_q`` is provided) are written as exact
+``0.0``. Supports both dense BSHD and packed varlen THD layouts.
+"""
+
+from functools import lru_cache
+from typing import Optional
+
+import flydsl.compiler as flyc
+import flydsl.expr as fx
+from flydsl.expr import const_expr, gpu, range_constexpr
+from flydsl.expr.typing import Vector as Vec
+
+from ._common import (
+    as_global_ptr,
+    check_gfx1201_arch,
+    current_raw_stream,
+    get_dummy_i32,
+    run_compiled,
+)
+
+
+def _dtype_str(torch_dtype) -> str:
+    import torch
+
+    if torch_dtype == torch.bfloat16:
+        return "bf16"
+    if torch_dtype == torch.float16:
+        return "f16"
+    raise ValueError(f"bwd_postprocess supports bf16/f16, got {torch_dtype!r}")
+
+
+def _fly_dtype(dtype_str: str):
+    if dtype_str == "bf16":
+        return fx.BFloat16
+    if dtype_str == "f16":
+        return fx.Float16
+    raise ValueError(f"Unsupported dtype_str {dtype_str!r}")
+
+
+def build_bwd_postprocess_gfx1201_module(
+    head_dim_qk: int,
+    out_dtype_str: str = "bf16",
+    has_cu_seqlens_q: bool = False,
+    has_seqused_q: bool = False,
+):
+    """Build FlyDSL Stage-3 ``dQ_accum -> dQ`` scale+cast kernel for ``gfx1201``."""
+    assert head_dim_qk >= 1
+    out_numeric = _fly_dtype(out_dtype_str)
+
+    WARP_SIZE = 32
+    ROWS_PER_WG = 4
+    BLOCK_SIZE = ROWS_PER_WG * WARP_SIZE
+
+    VEC = 4 if (head_dim_qk % 4 == 0) else 1
+    NUM_CHUNKS = head_dim_qk // VEC
+    ITERS = (NUM_CHUNKS + WARP_SIZE - 1) // WARP_SIZE
+    NEEDS_GUARD = (ITERS * WARP_SIZE) != NUM_CHUNKS
+
+    kernel_tag = (
+        f"fa4_bwd_post_gfx1201_{out_dtype_str}_d{head_dim_qk}"
+        f"_cu{int(has_cu_seqlens_q)}_su{int(has_seqused_q)}"
+    )
+
+    @flyc.kernel(known_block_size=[BLOCK_SIZE, 1, 1])
+    def bwd_postprocess_kernel(
+        DQ_ACCUM: fx.Tensor,
+        DQ_OUT: fx.Tensor,
+        CU_SEQLENS_Q: fx.Tensor,
+        SEQUSED_Q: fx.Tensor,
+        batch_size: fx.Int32,
+        num_heads_q: fx.Int32,
+        max_seqlen_q: fx.Int32,
+        stride_dqa_b: fx.Int64,
+        stride_dqa_s: fx.Int64,
+        stride_dqa_h: fx.Int64,
+        stride_dq_b: fx.Int64,
+        stride_dq_s: fx.Int64,
+        stride_dq_h: fx.Int64,
+        sm_scale: fx.Float32,
+    ):
+        dqa_ptr = as_global_ptr(DQ_ACCUM, fx.Float32)
+        dq_ptr = as_global_ptr(DQ_OUT, out_numeric)
+        cu_ptr = as_global_ptr(CU_SEQLENS_Q, fx.Int32)
+        su_ptr = as_global_ptr(SEQUSED_Q, fx.Int32)
+
+        tid = fx.Int64(gpu.thread_idx.x)
+        bid = fx.Int64(gpu.block_idx.x)
+        wave_id = tid // fx.Int64(WARP_SIZE)
+        lane = tid % fx.Int64(WARP_SIZE)
+
+        row_linear = bid * fx.Int64(ROWS_PER_WG) + wave_id
+        num_heads_i64 = fx.Int64(num_heads_q)
+        max_sq_i64 = fx.Int64(max_seqlen_q)
+        total_rows = fx.Int64(batch_size) * max_sq_i64 * num_heads_i64
+
+        if row_linear < total_rows:
+            q_local = row_linear % max_sq_i64
+            bh = row_linear // max_sq_i64
+            head_idx = bh % num_heads_i64
+            batch_idx = bh // num_heads_i64
+
+            if const_expr(has_cu_seqlens_q):
+                seq_start = fx.Int64(fx.ptr_load(cu_ptr + batch_idx))
+                seq_end = fx.Int64(fx.ptr_load(cu_ptr + (batch_idx + fx.Int64(1))))
+                seq_phys = seq_end - seq_start
+                if const_expr(has_seqused_q):
+                    seq_used = fx.Int64(fx.ptr_load(su_ptr + batch_idx))
+                else:
+                    seq_used = seq_phys
+                in_phys = q_local < seq_phys
+                in_active = q_local < seq_used
+                q_coord = seq_start + q_local
+                b_coord = fx.Int64(0)
+            else:
+                if const_expr(has_seqused_q):
+                    seq_used = fx.Int64(fx.ptr_load(su_ptr + batch_idx))
+                    in_active = q_local < seq_used
+                else:
+                    in_active = q_local < max_sq_i64
+                in_phys = q_local < max_sq_i64
+                q_coord = q_local
+                b_coord = batch_idx
+
+            if in_phys:
+                dqa_row_base = (
+                    b_coord * stride_dqa_b
+                    + q_coord * stride_dqa_s
+                    + head_idx * stride_dqa_h
+                )
+                dq_row_base = (
+                    b_coord * stride_dq_b
+                    + q_coord * stride_dq_s
+                    + head_idx * stride_dq_h
+                )
+
+                if const_expr(VEC > 1):
+                    scale_vec = Vec.from_elements([sm_scale], fx.Float32).broadcast_to(
+                        VEC
+                    )
+                    zero_out = Vec.filled(VEC, 0.0, out_numeric)
+                else:
+                    zero_out = out_numeric(0.0)
+
+                for ci in range_constexpr(ITERS):
+                    chunk_idx = lane + fx.Int64(ci * WARP_SIZE)
+                    d_off = chunk_idx * fx.Int64(VEC)
+                    if const_expr(NEEDS_GUARD):
+                        if chunk_idx < fx.Int64(NUM_CHUNKS):
+                            if const_expr(VEC > 1):
+                                if in_active:
+                                    v = Vec(
+                                        fx.make_view(
+                                            fx.add_offset(dqa_ptr, dqa_row_base + d_off),
+                                            fx.make_layout(VEC, 1),
+                                        ).load()
+                                    )
+                                    fx.make_view(
+                                        fx.add_offset(dq_ptr, dq_row_base + d_off),
+                                        fx.make_layout(VEC, 1),
+                                    ).store(Vec(v * scale_vec).to(out_numeric))
+                                else:
+                                    fx.make_view(
+                                        fx.add_offset(dq_ptr, dq_row_base + d_off),
+                                        fx.make_layout(VEC, 1),
+                                    ).store(zero_out)
+                            else:
+                                if in_active:
+                                    s = fx.Float32(
+                                        fx.ptr_load(dqa_ptr + (dqa_row_base + d_off))
+                                    )
+                                    fx.ptr_store(
+                                        (s * sm_scale).to(out_numeric),
+                                        dq_ptr + (dq_row_base + d_off),
+                                    )
+                                else:
+                                    fx.ptr_store(
+                                        zero_out, dq_ptr + (dq_row_base + d_off)
+                                    )
+                    else:
+                        if const_expr(VEC > 1):
+                            if in_active:
+                                v = Vec(
+                                    fx.make_view(
+                                        fx.add_offset(dqa_ptr, dqa_row_base + d_off),
+                                        fx.make_layout(VEC, 1),
+                                    ).load()
+                                )
+                                fx.make_view(
+                                    fx.add_offset(dq_ptr, dq_row_base + d_off),
+                                    fx.make_layout(VEC, 1),
+                                ).store(Vec(v * scale_vec).to(out_numeric))
+                            else:
+                                fx.make_view(
+                                    fx.add_offset(dq_ptr, dq_row_base + d_off),
+                                    fx.make_layout(VEC, 1),
+                                ).store(zero_out)
+                        else:
+                            if in_active:
+                                s = fx.Float32(
+                                    fx.ptr_load(dqa_ptr + (dqa_row_base + d_off))
+                                )
+                                fx.ptr_store(
+                                    (s * sm_scale).to(out_numeric),
+                                    dq_ptr + (dq_row_base + d_off),
+                                )
+                            else:
+                                fx.ptr_store(zero_out, dq_ptr + (dq_row_base + d_off))
+
+    @flyc.jit
+    def launch_bwd_postprocess(
+        DQ_ACCUM: fx.Tensor,
+        DQ_OUT: fx.Tensor,
+        CU_SEQLENS_Q: fx.Tensor,
+        SEQUSED_Q: fx.Tensor,
+        batch_size: fx.Int32,
+        num_heads_q: fx.Int32,
+        max_seqlen_q: fx.Int32,
+        stride_dqa_b: fx.Int64,
+        stride_dqa_s: fx.Int64,
+        stride_dqa_h: fx.Int64,
+        stride_dq_b: fx.Int64,
+        stride_dq_s: fx.Int64,
+        stride_dq_h: fx.Int64,
+        sm_scale: fx.Float32,
+        stream: fx.Stream = fx.Stream(None),  # noqa: B008
+    ):
+        total_rows = (
+            fx.Uint64(batch_size) * fx.Uint64(num_heads_q) * fx.Uint64(max_seqlen_q)
+        )
+        grid_x = (total_rows + fx.Uint64(ROWS_PER_WG - 1)) // fx.Uint64(ROWS_PER_WG)
+        bwd_postprocess_kernel._func.__name__ = kernel_tag
+        kernel_attrs = {
+            "rocdl.flat_work_group_size": f"{BLOCK_SIZE},{BLOCK_SIZE}",
+        }
+        launcher = bwd_postprocess_kernel(
+            DQ_ACCUM,
+            DQ_OUT,
+            CU_SEQLENS_Q,
+            SEQUSED_Q,
+            batch_size,
+            num_heads_q,
+            max_seqlen_q,
+            stride_dqa_b,
+            stride_dqa_s,
+            stride_dqa_h,
+            stride_dq_b,
+            stride_dq_s,
+            stride_dq_h,
+            sm_scale,
+            value_attrs=kernel_attrs,
+        )
+        launcher.launch(grid=(grid_x, 1, 1), block=(BLOCK_SIZE, 1, 1), stream=stream)
+
+    def _launch(*args, **kwargs):
+        stream = kwargs.pop("stream", fx.Stream(None))
+        run_compiled(launch_bwd_postprocess, *args, stream)
+
+    return _launch
+
+
+@lru_cache(maxsize=64)
+def get_cached_bwd_postprocess_gfx1201(
+    device_index: int,
+    head_dim_qk: int,
+    out_dtype_str: str,
+    has_cu_seqlens_q: bool,
+    has_seqused_q: bool,
+):
+    del device_index
+    return build_bwd_postprocess_gfx1201_module(
+        head_dim_qk=head_dim_qk,
+        out_dtype_str=out_dtype_str,
+        has_cu_seqlens_q=has_cu_seqlens_q,
+        has_seqused_q=has_seqused_q,
+    )
+
+
+def run_bwd_postprocess_gfx1201(
+    dq_accum,
+    dq_out,
+    *,
+    softmax_scale: float,
+    cu_seqlens_q=None,
+    seqused_q=None,
+    max_seqlen_q: Optional[int] = None,
+):
+    """Run Stage-3 backward postprocess: ``dq_out = cast(dq_accum * softmax_scale)``."""
+    dev_idx = dq_accum.device.index
+    check_gfx1201_arch(dev_idx)
+
+    is_cu_q = cu_seqlens_q is not None
+    is_su_q = seqused_q is not None
+    out_dtype_str = _dtype_str(dq_out.dtype)
+
+    if is_cu_q:
+        total_q, num_heads_q, head_dim_qk = dq_out.shape
+        batch_size = int(cu_seqlens_q.shape[0]) - 1
+        max_sq = int(max_seqlen_q) if max_seqlen_q is not None else int(total_q)
+        stride_dqa_b, stride_dqa_s, stride_dqa_h = (
+            0,
+            dq_accum.stride(0),
+            dq_accum.stride(1),
+        )
+        stride_dq_b, stride_dq_s, stride_dq_h = 0, dq_out.stride(0), dq_out.stride(1)
+    else:
+        batch_size, max_sq, num_heads_q, head_dim_qk = dq_out.shape
+        total_q = max_sq
+        stride_dqa_b, stride_dqa_s, stride_dqa_h = (
+            dq_accum.stride(0),
+            dq_accum.stride(1),
+            dq_accum.stride(2),
+        )
+        stride_dq_b, stride_dq_s, stride_dq_h = (
+            dq_out.stride(0),
+            dq_out.stride(1),
+            dq_out.stride(2),
+        )
+
+    if batch_size == 0 or max_sq == 0 or total_q == 0 or num_heads_q == 0:
+        return dq_out
+
+    dummy_i32 = get_dummy_i32(dq_accum.device)
+    cu_arg = cu_seqlens_q.contiguous() if is_cu_q else dummy_i32
+    su_arg = seqused_q.contiguous() if is_su_q else dummy_i32
+
+    stream = fx.Stream(current_raw_stream(dev_idx))
+    launcher = get_cached_bwd_postprocess_gfx1201(
+        dev_idx,
+        int(head_dim_qk),
+        out_dtype_str,
+        is_cu_q,
+        is_su_q,
+    )
+    launcher(
+        dq_accum,
+        dq_out,
+        cu_arg,
+        su_arg,
+        int(batch_size),
+        int(num_heads_q),
+        int(max_sq),
+        int(stride_dqa_b),
+        int(stride_dqa_s),
+        int(stride_dqa_h),
+        int(stride_dq_b),
+        int(stride_dq_s),
+        int(stride_dq_h),
+        float(softmax_scale),
+        stream=stream,
+    )
+    return dq_out

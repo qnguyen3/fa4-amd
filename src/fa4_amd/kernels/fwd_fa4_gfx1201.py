@@ -555,22 +555,24 @@ def build_fa4_fwd_gfx1201_module(
                 fx.add_offset(f32_ptr, fx.Int64(base_idx) + fx.Int64(4)), fx.make_layout(4, 1)
             ).store(hi)
 
-        def _pack_bf16_v8(f32_vals):
-            """Pack 8 f32 values into v8bf16 via upper-16-bit bitwise truncation."""
-            c16 = fx.Int32(16)
-            cmask = fx.Int32(0xFFFF0000)
-            pairs = []
-            for j in range_constexpr(4):
-                lo = fx.Float32(f32_vals[j * 2]).bitcast(fx.Int32)
-                hi = fx.Float32(f32_vals[j * 2 + 1]).bitcast(fx.Int32)
-                pairs.append((hi & cmask) | lo.shrui(c16))
-            return Vec.from_elements(pairs, fx.Int32).bitcast(elem_dtype)
-
         def _pack_half_v8(f32_vals):
-            if const_expr(dtype_str == "bf16"):
-                return _pack_bf16_v8(f32_vals)
-            elems = [fx.Float32(f32_vals[j]).to(elem_dtype) for j in range_constexpr(8)]
-            return Vec.from_elements(elems, elem_dtype)
+            if const_expr(dtype_str == "f16"):
+                return Vec.from_elements(
+                    [fx.Float32(f32_vals[j]) for j in range_constexpr(8)], fx.Float32
+                ).to(elem_dtype)
+            # Fast branchless IEEE RNE FP32 -> BF16 for gfx1201 (no v_cvt_pk_bf16_f32).
+            c_7fff = fx.Int32(0x7FFF)
+            c_one = fx.Int32(1)
+            c_16 = fx.Int32(16)
+            c_hi = fx.Int32(0xFFFF0000)
+            dwords = []
+            for j in range_constexpr(4):
+                b0 = fx.Float32(f32_vals[2 * j]).bitcast(fx.Int32)
+                b1 = fx.Float32(f32_vals[2 * j + 1]).bitcast(fx.Int32)
+                r0 = b0 + c_7fff + (b0.shrui(c_16) & c_one)
+                r1 = b1 + c_7fff + (b1.shrui(c_16) & c_one)
+                dwords.append(r0.shrui(c_16) | (r1 & c_hi))
+            return Vec.from_elements(dwords, fx.Int32).bitcast(fx.BFloat16)
 
         def _exp2_poly(x):
             """FA4 degree-3 Horner polynomial approximation of 2^x on VALU FMA."""

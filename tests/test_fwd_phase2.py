@@ -1237,7 +1237,7 @@ def test_phase2_review_fp8_scales_combine_cache_and_validation() -> None:
         run_fa4_combine_gfx1201(op5, lp5, lse_layout="bhq")
     # Autograd guard on flash_attn_combine
     op_grad = op5.clone().requires_grad_(True)
-    with pytest.raises(NotImplementedError, match="Phase 3"):
+    with pytest.raises(NotImplementedError, match="Autograd"):
         flash_attn_combine(op_grad, lp5)
     with torch.no_grad():
         flash_attn_combine(op_grad, lp5)

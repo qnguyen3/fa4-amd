@@ -321,3 +321,25 @@ def invoke_mask_mod(
             b_idx, h_idx, q_idx, kv_idx, seqlen_info, aux_views, aux_scalars
         )
     return mask_mod(b_idx, h_idx, q_idx, kv_idx, seqlen_info, aux_views)
+
+
+def invoke_score_mod_bwd(
+    score_mod_bwd,
+    grad,
+    score,
+    b_idx,
+    h_idx,
+    q_idx,
+    kv_idx,
+    seqlen_info,
+    aux_views,
+    aux_scalars,
+):
+    """Invoke a user ``score_mod_bwd`` supporting both 8-arg and 9-arg FA4 signatures."""
+    if callable_accepts_n_args(score_mod_bwd, 9):
+        return score_mod_bwd(
+            grad, score, b_idx, h_idx, q_idx, kv_idx, seqlen_info, aux_views, aux_scalars
+        )
+    return score_mod_bwd(
+        grad, score, b_idx, h_idx, q_idx, kv_idx, seqlen_info, aux_views
+    )

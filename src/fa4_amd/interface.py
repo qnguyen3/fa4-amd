@@ -7,18 +7,18 @@ Reference signatures taken from:
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Callable, Optional, Tuple
+from typing import Any, Callable, Optional, Tuple
+
+import torch
 
 from .types import (
     BlockSparseTensorsTorch,
+    BwdConfig,
     FwdConfig,
     SeqlenInfoQK,
     TensorwiseScales,
     create_block_sparse_tensors,
 )
-
-if TYPE_CHECKING:
-    import torch
 
 
 def _resolve_config(config: Optional[Any]) -> FwdConfig:
@@ -31,8 +31,6 @@ def _resolve_config(config: Optional[Any]) -> FwdConfig:
 
 def _validate_scales_dispatch(q: torch.Tensor, scales: Optional[Any]) -> bool:
     """Validate ``scales`` against input dtype and return True if FP8 path should run."""
-    import torch
-
     is_fp8 = q.dtype == torch.float8_e4m3fn
     if scales is not None:
         if not isinstance(scales, TensorwiseScales):
@@ -144,6 +142,381 @@ def _dispatch_fwd(
     )
 
 
+def flash_attn_bwd(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    out: torch.Tensor,
+    dout: torch.Tensor,
+    lse: torch.Tensor,
+    *,
+    dlse: Optional[torch.Tensor] = None,
+    softmax_scale: Optional[float] = None,
+    causal: bool = False,
+    window_size: Tuple[Optional[int], Optional[int]] = (None, None),
+    learnable_sink: Optional[torch.Tensor] = None,
+    softcap: float = 0.0,
+    deterministic: bool = False,
+    cu_seqlens_q: Optional[torch.Tensor] = None,
+    cu_seqlens_k: Optional[torch.Tensor] = None,
+    seqused_q: Optional[torch.Tensor] = None,
+    seqused_k: Optional[torch.Tensor] = None,
+    max_seqlen_q: Optional[int] = None,
+    max_seqlen_k: Optional[int] = None,
+    score_mod: Optional[Callable] = None,
+    score_mod_bwd: Optional[Callable] = None,
+    mask_mod: Optional[Callable] = None,
+    aux_tensors: Optional[list] = None,
+    aux_scalars: Optional[tuple] = None,
+    dq: Optional[torch.Tensor] = None,
+    dk: Optional[torch.Tensor] = None,
+    dv: Optional[torch.Tensor] = None,
+    bwd_config: Optional[BwdConfig] = None,
+):
+    """Run FlashAttention-4 backward directly on ``gfx1201``.
+
+    Returns:
+        ``(dq, dk, dv)`` when ``learnable_sink is None``, else ``(dq, dk, dv, dsink)``.
+    """
+    from .kernels.bwd_fa4_gfx1201 import run_fa4_bwd_gfx1201
+
+    dq_o, dk_o, dv_o, dsink = run_fa4_bwd_gfx1201(
+        q,
+        k,
+        v,
+        out,
+        dout,
+        lse,
+        dlse=dlse,
+        softmax_scale=softmax_scale,
+        causal=causal,
+        window_size=window_size,
+        learnable_sink=learnable_sink,
+        softcap=softcap,
+        deterministic=deterministic,
+        cu_seqlens_q=cu_seqlens_q,
+        cu_seqlens_k=cu_seqlens_k,
+        seqused_q=seqused_q,
+        seqused_k=seqused_k,
+        max_seqlen_q=max_seqlen_q,
+        max_seqlen_k=max_seqlen_k,
+        score_mod=score_mod,
+        score_mod_bwd=score_mod_bwd,
+        mask_mod=mask_mod,
+        aux_tensors=aux_tensors,
+        aux_scalars=aux_scalars,
+        dq=dq,
+        dk=dk,
+        dv=dv,
+        bwd_config=bwd_config,
+    )
+    if learnable_sink is None:
+        return dq_o, dk_o, dv_o
+    return dq_o, dk_o, dv_o, dsink
+
+
+class FlashAttnFunc(torch.autograd.Function):
+    """PyTorch autograd function matching ``flash_attn.cute.interface.FlashAttnFunc``."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        qv: Optional[torch.Tensor] = None,
+        gather_kv_indices: Optional[torch.Tensor] = None,
+        softmax_scale: Optional[float] = None,
+        causal: bool = False,
+        window_size: Tuple[Optional[int], Optional[int]] = (None, None),
+        learnable_sink: Optional[torch.Tensor] = None,
+        softcap: float = 0.0,
+        num_splits: int = 1,
+        pack_gqa: Optional[bool] = None,
+        deterministic: bool = False,
+        score_mod: Optional[Callable] = None,
+        score_mod_bwd: Optional[Callable] = None,
+        mask_mod: Optional[Callable] = None,
+        aux_tensors: Optional[list] = None,
+        aux_scalars: Optional[tuple] = None,
+        block_sparse_tensors: Optional[Any] = None,
+        block_sparse_tensors_bwd: Optional[Any] = None,
+        return_lse: bool = False,
+        gather_bwd_recompute_p: bool = False,
+        gather_bwd_token_chunk: Optional[int] = None,
+        config: Optional[Any] = None,
+        scales: Optional[Any] = None,
+    ):
+        del qv, gather_kv_indices, gather_bwd_recompute_p, gather_bwd_token_chunk
+        if q.dtype == torch.float8_e4m3fn:
+            raise NotImplementedError(
+                "Backward pass for FP8 inputs is not supported; use bf16 or fp16 for training"
+            )
+        if block_sparse_tensors is not None or block_sparse_tensors_bwd is not None:
+            raise NotImplementedError(
+                "Block-sparse backward is not yet implemented on gfx1201"
+            )
+
+        aux_scalars_t = tuple(aux_scalars) if aux_scalars else None
+        out, lse = _dispatch_fwd(
+            q,
+            k,
+            v,
+            softmax_scale=softmax_scale,
+            causal=causal,
+            window_size=window_size,
+            learnable_sink=learnable_sink,
+            softcap=softcap,
+            num_splits=num_splits,
+            pack_gqa=pack_gqa,
+            score_mod=score_mod,
+            mask_mod=mask_mod,
+            aux_tensors=aux_tensors,
+            aux_scalars=aux_scalars_t,
+            block_sparse_tensors=block_sparse_tensors,
+            return_lse=True,
+            config=config,
+            scales=scales,
+        )
+        ctx.save_for_backward(q, k, v, out, lse, learnable_sink, *(aux_tensors or ()))
+        ctx.softmax_scale = softmax_scale
+        ctx.causal = causal
+        ctx.window_size = window_size
+        ctx.softcap = softcap
+        ctx.deterministic = deterministic
+        ctx.return_lse = return_lse
+        ctx.score_mod = score_mod
+        ctx.score_mod_bwd = score_mod_bwd
+        ctx.mask_mod = mask_mod
+        ctx.aux_scalars = aux_scalars_t
+        ctx.set_materialize_grads(False)
+        if not return_lse:
+            ctx.mark_non_differentiable(lse)
+        return out, lse
+
+    @staticmethod
+    def backward(ctx, dout, dlse):
+        q, k, v, out, lse, learnable_sink, *aux = ctx.saved_tensors
+        aux_tensors = aux if aux else None
+        if not ctx.return_lse:
+            dlse = None
+        if dout is None:
+            dout = torch.zeros_like(out)
+
+        from .kernels.bwd_fa4_gfx1201 import run_fa4_bwd_gfx1201
+
+        dq, dk, dv, dsink = run_fa4_bwd_gfx1201(
+            q,
+            k,
+            v,
+            out,
+            dout,
+            lse,
+            dlse=dlse,
+            softmax_scale=ctx.softmax_scale,
+            causal=ctx.causal,
+            window_size=ctx.window_size,
+            learnable_sink=learnable_sink,
+            softcap=ctx.softcap,
+            deterministic=ctx.deterministic,
+            score_mod=ctx.score_mod,
+            score_mod_bwd=ctx.score_mod_bwd,
+            mask_mod=ctx.mask_mod,
+            aux_tensors=aux_tensors,
+            aux_scalars=ctx.aux_scalars,
+        )
+        return (
+            dq if ctx.needs_input_grad[0] else None,
+            dk if ctx.needs_input_grad[1] else None,
+            dv if ctx.needs_input_grad[2] else None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            dsink if (learnable_sink is not None and ctx.needs_input_grad[8]) else None,
+            *((None,) * 16),
+        )
+
+
+class FlashAttnVarlenFunc(torch.autograd.Function):
+    """PyTorch autograd function matching ``flash_attn.cute.interface.FlashAttnVarlenFunc``."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        qv: Optional[torch.Tensor] = None,
+        cu_seqlens_q: Optional[torch.Tensor] = None,
+        cu_seqlens_k: Optional[torch.Tensor] = None,
+        max_seqlen_q: Optional[int] = None,
+        max_seqlen_k: Optional[int] = None,
+        min_seqlen_k: Optional[int] = None,
+        seqused_q: Optional[torch.Tensor] = None,
+        seqused_k: Optional[torch.Tensor] = None,
+        gather_kv_indices: Optional[torch.Tensor] = None,
+        page_table: Optional[torch.Tensor] = None,
+        softmax_scale: Optional[float] = None,
+        causal: bool = False,
+        window_size: Tuple[Optional[int], Optional[int]] = (None, None),
+        learnable_sink: Optional[torch.Tensor] = None,
+        softcap: float = 0.0,
+        num_splits: int = 1,
+        pack_gqa: Optional[bool] = None,
+        deterministic: bool = False,
+        score_mod: Optional[Callable] = None,
+        score_mod_bwd: Optional[Callable] = None,
+        mask_mod: Optional[Callable] = None,
+        block_sparse_tensors: Optional[BlockSparseTensorsTorch] = None,
+        aux_tensors: Optional[list] = None,
+        aux_scalars: Optional[tuple] = None,
+        return_lse: bool = False,
+        scheduler_metadata: Optional[Any] = None,
+        seqlen_k_per_split: Optional[int] = None,
+        disable_scheduler_metadata: bool = False,
+        gather_bwd_recompute_p: bool = False,
+        gather_bwd_token_chunk: Optional[int] = None,
+        config: Optional[Any] = None,
+        scales: Optional[TensorwiseScales] = None,
+    ):
+        del (
+            qv,
+            min_seqlen_k,
+            gather_kv_indices,
+            page_table,
+            scheduler_metadata,
+            seqlen_k_per_split,
+            disable_scheduler_metadata,
+            gather_bwd_recompute_p,
+            gather_bwd_token_chunk,
+        )
+        if q.dtype == torch.float8_e4m3fn:
+            raise NotImplementedError(
+                "Backward pass for FP8 inputs is not supported; use bf16 or fp16 for training"
+            )
+        if block_sparse_tensors is not None:
+            raise NotImplementedError(
+                "Block-sparse backward is not yet implemented on gfx1201"
+            )
+
+        aux_scalars_t = tuple(aux_scalars) if aux_scalars else None
+        out, lse = _dispatch_fwd(
+            q,
+            k,
+            v,
+            cu_seqlens_q=cu_seqlens_q,
+            cu_seqlens_k=cu_seqlens_k,
+            max_seqlen_q=max_seqlen_q,
+            max_seqlen_k=max_seqlen_k,
+            seqused_q=seqused_q,
+            seqused_k=seqused_k,
+            softmax_scale=softmax_scale,
+            causal=causal,
+            window_size=window_size,
+            learnable_sink=learnable_sink,
+            softcap=softcap,
+            num_splits=num_splits,
+            pack_gqa=pack_gqa,
+            score_mod=score_mod,
+            mask_mod=mask_mod,
+            aux_tensors=aux_tensors,
+            aux_scalars=aux_scalars_t,
+            block_sparse_tensors=block_sparse_tensors,
+            return_lse=True,
+            config=config,
+            scales=scales,
+        )
+        ctx.save_for_backward(
+            q,
+            k,
+            v,
+            out,
+            lse,
+            learnable_sink,
+            cu_seqlens_q,
+            cu_seqlens_k,
+            seqused_q,
+            seqused_k,
+            *(aux_tensors or ()),
+        )
+        ctx.max_seqlen_q = max_seqlen_q
+        ctx.max_seqlen_k = max_seqlen_k
+        ctx.softmax_scale = softmax_scale
+        ctx.causal = causal
+        ctx.window_size = window_size
+        ctx.softcap = softcap
+        ctx.deterministic = deterministic
+        ctx.return_lse = return_lse
+        ctx.score_mod = score_mod
+        ctx.score_mod_bwd = score_mod_bwd
+        ctx.mask_mod = mask_mod
+        ctx.aux_scalars = aux_scalars_t
+        ctx.set_materialize_grads(False)
+        if not return_lse:
+            ctx.mark_non_differentiable(lse)
+        return out, lse
+
+    @staticmethod
+    def backward(ctx, dout, dlse):
+        (
+            q,
+            k,
+            v,
+            out,
+            lse,
+            learnable_sink,
+            cu_seqlens_q,
+            cu_seqlens_k,
+            seqused_q,
+            seqused_k,
+            *aux,
+        ) = ctx.saved_tensors
+        aux_tensors = aux if aux else None
+        if not ctx.return_lse:
+            dlse = None
+        if dout is None:
+            dout = torch.zeros_like(out)
+
+        from .kernels.bwd_fa4_gfx1201 import run_fa4_bwd_gfx1201
+
+        dq, dk, dv, dsink = run_fa4_bwd_gfx1201(
+            q,
+            k,
+            v,
+            out,
+            dout,
+            lse,
+            dlse=dlse,
+            softmax_scale=ctx.softmax_scale,
+            causal=ctx.causal,
+            window_size=ctx.window_size,
+            learnable_sink=learnable_sink,
+            softcap=ctx.softcap,
+            deterministic=ctx.deterministic,
+            cu_seqlens_q=cu_seqlens_q,
+            cu_seqlens_k=cu_seqlens_k,
+            seqused_q=seqused_q,
+            seqused_k=seqused_k,
+            max_seqlen_q=ctx.max_seqlen_q,
+            max_seqlen_k=ctx.max_seqlen_k,
+            score_mod=ctx.score_mod,
+            score_mod_bwd=ctx.score_mod_bwd,
+            mask_mod=ctx.mask_mod,
+            aux_tensors=aux_tensors,
+            aux_scalars=ctx.aux_scalars,
+        )
+        return (
+            dq if ctx.needs_input_grad[0] else None,
+            dk if ctx.needs_input_grad[1] else None,
+            dv if ctx.needs_input_grad[2] else None,
+            *((None,) * 13),
+            dsink if (learnable_sink is not None and ctx.needs_input_grad[16]) else None,
+            *((None,) * 18),
+        )
+
+
 def flash_attn_func(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -174,52 +547,49 @@ def flash_attn_func(
     """Compute Flash Attention 4 on AMD RDNA 4 GPUs (gfx1201).
 
     Matches the signature and BSHD tensor convention of
-    ``flash_attn.cute.flash_attn_func``:
-
-    Args:
-        q: Query tensor ``(batch, seqlen_q, num_heads, head_dim_qk)`` (bf16/fp16/fp8_e4m3fn).
-        k: Key tensor ``(batch, seqlen_k, num_heads_kv, head_dim_qk)``.
-        v: Value tensor ``(batch, seqlen_k, num_heads_kv, head_dim_v)``.
-        softmax_scale: Scaling factor applied to QK^T (defaults to ``1 / sqrt(head_dim_qk)``).
-        causal: Whether to apply bottom-right causal attention masking.
-        window_size: ``(left, right)`` sliding window bounds (``None`` or ``-1`` = unbounded).
-        learnable_sink: Optional per-query-head natural-log sink logit ``(num_heads,)``.
-        softcap: Optional logit softcap ``softcap * tanh(score / softcap)`` (0.0 disables).
-            When combined with ``score_mod``, softcap is applied after ``score_mod`` without
-            re-applying ``softmax_scale`` and preserves masked entries.
-        num_splits: Split-KV partition count (``1`` = no split, ``0`` = auto heuristic, ``>1`` = fixed).
-        pack_gqa: Optional GQA query-head packing toggle (``None`` uses heuristic).
-        score_mod: Optional FlyDSL-traced score modification callable.
-        mask_mod: Optional FlyDSL-traced boolean mask callable. When combined with ``causal``
-            or ``window_size``, both masks are intersected (logical AND).
-        aux_tensors: Optional list of auxiliary device tensors passed to ``score_mod``/``mask_mod``.
-        aux_scalars: Optional tuple of runtime scalars passed to ``score_mod``/``mask_mod``.
-        block_sparse_tensors: Optional :class:`BlockSparseTensorsTorch` CSR block sparsity metadata.
-        return_lse: Whether to return FP32 log-sum-exp ``(batch, num_heads, seqlen_q)``.
-        config: Optional :class:`FwdConfig` tuning override.
-        scales: Optional :class:`TensorwiseScales` FP8 dequantization scales.
-
-    Returns:
-        ``(out, lse)`` tuple where ``out`` has shape
-        ``(batch, seqlen_q, num_heads, head_dim_v)`` (bf16 for FP8 inputs, else
-        ``q.dtype``) and ``lse`` is an FP32 tensor of shape
-        ``(batch, num_heads, seqlen_q)`` when ``return_lse=True`` else ``None``.
+    ``flash_attn.cute.flash_attn_func``. Supports full PyTorch autograd
+    (forward + backward) when ``torch.is_grad_enabled()`` and any input
+    requires grad.
     """
-    import torch
-
     if qv is not None:
         raise NotImplementedError("MLA absorbed qv is not yet implemented on gfx1201")
     if gather_kv_indices is not None or gather_bwd_recompute_p or gather_bwd_token_chunk is not None:
         raise NotImplementedError("Sparse top-k KV gather is not yet implemented on gfx1201")
-    if score_mod_bwd is not None or block_sparse_tensors_bwd is not None:
-        raise NotImplementedError("Backward score_mod / block_sparse is planned for Phase 3")
-    if torch.is_grad_enabled() and any(
+    if block_sparse_tensors_bwd is not None:
+        raise NotImplementedError("Block-sparse backward is not yet implemented on gfx1201")
+
+    needs_autograd = torch.is_grad_enabled() and any(
         t is not None and t.requires_grad for t in (q, k, v, learnable_sink)
-    ):
-        raise NotImplementedError(
-            "Autograd / backward pass is planned for Phase 3; wrap inference calls in torch.no_grad()"
+    )
+    if needs_autograd:
+        out, lse = FlashAttnFunc.apply(
+            q,
+            k,
+            v,
+            qv,
+            gather_kv_indices,
+            softmax_scale,
+            causal,
+            window_size,
+            learnable_sink,
+            softcap,
+            num_splits,
+            pack_gqa,
+            deterministic,
+            score_mod,
+            score_mod_bwd,
+            mask_mod,
+            aux_tensors,
+            aux_scalars,
+            block_sparse_tensors,
+            block_sparse_tensors_bwd,
+            return_lse,
+            gather_bwd_recompute_p,
+            gather_bwd_token_chunk,
+            config,
+            scales,
         )
-    del deterministic  # forward pass is always deterministic
+        return out, (lse if return_lse else None)
 
     return _dispatch_fwd(
         q,
@@ -280,19 +650,7 @@ def flash_attn_varlen_func(
     config: Optional[Any] = None,
     scales: Optional[TensorwiseScales] = None,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
-    """Variable-length / packed THD Flash Attention 4 matching ``flash_attn.cute.flash_attn_varlen_func``.
-
-    Tensor shapes:
-      - Packed Q (``cu_seqlens_q`` given): ``q`` ``(total_q, num_heads_q, head_dim_qk)``,
-        ``out`` ``(total_q, num_heads_q, head_dim_v)``, ``lse`` ``(num_heads_q, total_q)``.
-      - Padded Q (``cu_seqlens_q is None``): ``q`` ``(batch, seqlen_q, num_heads_q, head_dim_qk)``,
-        ``out`` ``(batch, seqlen_q, num_heads_q, head_dim_v)``, ``lse`` ``(batch, num_heads_q, seqlen_q)``.
-      - Packed K/V (``cu_seqlens_k`` given): ``k/v`` ``(total_k, num_heads_kv, head_dim_{qk,v})``.
-      - Padded K/V (``cu_seqlens_k is None``): ``k/v`` ``(batch, seqlen_k, num_heads_kv, head_dim_{qk,v})``.
-      - Optional ``seqused_q`` / ``seqused_k`` ``(batch,)`` int32 override active lengths per sequence.
-    """
-    import torch
-
+    """Variable-length / packed THD Flash Attention 4 matching ``flash_attn.cute.flash_attn_varlen_func``."""
     if qv is not None:
         raise NotImplementedError("MLA absorbed qv is not yet implemented on gfx1201")
     if gather_kv_indices is not None or gather_bwd_recompute_p or gather_bwd_token_chunk is not None:
@@ -301,16 +659,51 @@ def flash_attn_varlen_func(
         raise NotImplementedError("Paged KV (page_table) is not yet implemented on gfx1201")
     if scheduler_metadata is not None or seqlen_k_per_split is not None:
         raise NotImplementedError("Custom scheduler_metadata / seqlen_k_per_split not supported")
-    if score_mod_bwd is not None:
-        raise NotImplementedError("Backward score_mod is planned for Phase 3")
-    if torch.is_grad_enabled() and any(
-        t is not None and t.requires_grad for t in (q, k, v, learnable_sink)
-    ):
-        raise NotImplementedError(
-            "Autograd / backward pass is planned for Phase 3; wrap inference calls in torch.no_grad()"
-        )
-    del deterministic, min_seqlen_k, disable_scheduler_metadata
 
+    needs_autograd = torch.is_grad_enabled() and any(
+        t is not None and t.requires_grad for t in (q, k, v, learnable_sink)
+    )
+    if needs_autograd:
+        out, lse = FlashAttnVarlenFunc.apply(
+            q,
+            k,
+            v,
+            qv,
+            cu_seqlens_q,
+            cu_seqlens_k,
+            max_seqlen_q,
+            max_seqlen_k,
+            min_seqlen_k,
+            seqused_q,
+            seqused_k,
+            gather_kv_indices,
+            page_table,
+            softmax_scale,
+            causal,
+            window_size,
+            learnable_sink,
+            softcap,
+            num_splits,
+            pack_gqa,
+            deterministic,
+            score_mod,
+            score_mod_bwd,
+            mask_mod,
+            block_sparse_tensors,
+            aux_tensors,
+            aux_scalars,
+            return_lse,
+            scheduler_metadata,
+            seqlen_k_per_split,
+            disable_scheduler_metadata,
+            gather_bwd_recompute_p,
+            gather_bwd_token_chunk,
+            config,
+            scales,
+        )
+        return out, (lse if return_lse else None)
+
+    del deterministic, min_seqlen_k, disable_scheduler_metadata, score_mod_bwd
     return _dispatch_fwd(
         q,
         k,
@@ -349,13 +742,11 @@ def flash_attn_combine(
     return_lse: bool = True,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
     """Combine Split-KV partial outputs and LSEs matching ``flash_attn.cute.flash_attn_combine``."""
-    import torch
-
     if torch.is_grad_enabled() and any(
         t is not None and t.requires_grad for t in (out_partial, lse_partial)
     ):
         raise NotImplementedError(
-            "Autograd / backward pass is planned for Phase 3; wrap inference calls in torch.no_grad()"
+            "Autograd for standalone flash_attn_combine is not implemented; wrap in torch.no_grad()"
         )
 
     from .kernels.fwd_combine_gfx1201 import run_fa4_combine_gfx1201
@@ -373,10 +764,14 @@ def flash_attn_combine(
 
 __all__ = [
     "BlockSparseTensorsTorch",
+    "BwdConfig",
+    "FlashAttnFunc",
+    "FlashAttnVarlenFunc",
     "FwdConfig",
     "SeqlenInfoQK",
     "TensorwiseScales",
     "create_block_sparse_tensors",
+    "flash_attn_bwd",
     "flash_attn_combine",
     "flash_attn_func",
     "flash_attn_varlen_func",
