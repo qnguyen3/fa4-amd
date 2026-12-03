@@ -101,7 +101,9 @@ def _time_backends_interleaved(
         order = names[shift:] + names[:shift]
         for name in order:
             if flush_buf is not None:
-                flush_buf.zero_()
+                # Read-evict 64 MB L3 cleanly (zero_() leaves dirty lines that
+                # write back during the timed kernel and skew latency by ~10-15%).
+                _ = flush_buf.sum()
             start = torch.cuda.Event(enable_timing=True)
             end = torch.cuda.Event(enable_timing=True)
             start.record()
@@ -260,7 +262,7 @@ def main() -> None:
     flush_buf = (
         None
         if args.no_flush
-        else torch.empty(_L3_FLUSH_BYTES // 4, dtype=torch.int32, device=device)
+        else torch.ones(_L3_FLUSH_BYTES // 4, dtype=torch.int32, device=device)
     )
 
     header = (

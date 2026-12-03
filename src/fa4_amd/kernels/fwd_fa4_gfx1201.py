@@ -29,6 +29,7 @@ from typing import Any, Callable, Optional, Tuple
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
+from flydsl._mlir.dialects import llvm as llvm_dialect
 from flydsl.compiler.protocol import extract_to_ir_values
 from flydsl.expr import const_expr, gpu, ptrtoint, range_constexpr, rocdl
 from flydsl.expr.typing import T
@@ -50,6 +51,7 @@ from ._common import (
     get_device_num_cus,
     get_dummy_f32,
     get_dummy_i32,
+    get_split_kv_workspace,
     invoke_mask_mod,
     invoke_score_mod,
     run_compiled,
@@ -181,6 +183,8 @@ def build_fa4_fwd_gfx1201_module(
     has_seqused_q: bool = False,
     has_seqused_k: bool = False,
     split_kv: bool = False,
+    fused_combine: bool = False,
+    write_final_lse: bool = False,
     score_mod: Optional[Callable] = None,
     mask_mod: Optional[Callable] = None,
     aux_tensor_specs: Tuple[Tuple[str, int], ...] = (),
@@ -232,6 +236,8 @@ def build_fa4_fwd_gfx1201_module(
     HAS_SINK = bool(has_sink)
     PACK_GQA = bool(pack_gqa)
     SPLIT_KV = bool(split_kv)
+    FUSED_COMBINE = bool(fused_combine and split_kv)
+    WRITE_FINAL_LSE = bool(write_final_lse and FUSED_COMBINE)
     RETURN_LSE = bool(return_lse or split_kv)
     HAS_CU_Q = bool(has_cu_seqlens_q)
     HAS_CU_K = bool(has_cu_seqlens_k)
@@ -347,6 +353,12 @@ def build_fa4_fwd_gfx1201_module(
     LDS_TOTAL_ELEMS = LDS_Q_SIZE + (
         max(LDS_K_SIZE, LDS_V_SIZE) if SHARE_KV_LDS else (LDS_K_SIZE + LDS_V_SIZE)
     )
+    if FUSED_COMBINE:
+        # Reserve (1 + NUM_WAVES) * 32 FP32 slots (= 2 half elements per FP32) for fused combine scratch.
+        LDS_TOTAL_ELEMS = max(LDS_TOTAL_ELEMS, (1 + NUM_WAVES) * 32 * 2)
+    COMBINE_NUM_D4 = HEAD_DIM_V // 4
+    COMBINE_ITERS_D = (COMBINE_NUM_D4 + WARP_SIZE - 1) // WARP_SIZE
+    COMBINE_NEEDS_D_GUARD = (COMBINE_ITERS_D * WARP_SIZE) != COMBINE_NUM_D4
 
     elem_numeric_cls = fx.BFloat16 if dtype_str == "bf16" else fx.Float16
     _TAG_TO_FLY = {
@@ -379,7 +391,8 @@ def build_fa4_fwd_gfx1201_module(
         f"_bm{BLOCK_M}_bn{BLOCK_N}_wpe{waves_per_eu}_c{int(CAUSAL)}"
         f"_wl{int(HAS_WINDOW_LEFT)}_wr{int(HAS_WINDOW_RIGHT)}"
         f"_sc{int(HAS_SOFTCAP)}_sk{int(HAS_SINK)}_pg{int(PACK_GQA)}"
-        f"_lse{int(RETURN_LSE)}_sp{int(SPLIT_KV)}_vl{int(HAS_CU_Q)}{int(HAS_CU_K)}{int(HAS_SU_Q)}{int(HAS_SU_K)}"
+        f"_lse{int(RETURN_LSE)}_sp{int(SPLIT_KV)}_fc{int(FUSED_COMBINE)}{int(WRITE_FINAL_LSE)}"
+        f"_vl{int(HAS_CU_Q)}{int(HAS_CU_K)}{int(HAS_SU_Q)}{int(HAS_SU_K)}"
         f"_ql{int(Q_IN_LDS)}_rt{rt_tag}_ex{EX2_EMU_FREQ}_pk{int(PREFETCH_K)}{mod_tag}"
     )
 
@@ -390,6 +403,9 @@ def build_fa4_fwd_gfx1201_module(
         V: fx.Tensor,
         O: fx.Tensor,
         LSE: fx.Tensor,
+        O_FINAL: fx.Tensor,
+        LSE_FINAL: fx.Tensor,
+        SPLIT_COUNTER: fx.Tensor,
         SINK: fx.Tensor,
         CU_SEQLENS_Q: fx.Tensor,
         CU_SEQLENS_K: fx.Tensor,
@@ -426,6 +442,9 @@ def build_fa4_fwd_gfx1201_module(
         stride_oh: fx.Int64,
         stride_o_split: fx.Int64,
         stride_lse_split: fx.Int64,
+        stride_of_b: fx.Int64,
+        stride_of_s: fx.Int64,
+        stride_of_h: fx.Int64,
         sp_mc_sb: fx.Int64,
         sp_mc_sh: fx.Int64,
         sp_mc_sm: fx.Int64,
@@ -453,6 +472,10 @@ def build_fa4_fwd_gfx1201_module(
         v_elem_ptr = as_global_ptr(V, elem_dtype)
         o_elem_ptr = as_global_ptr(O, fx.Float32 if const_expr(SPLIT_KV) else elem_dtype)
         lse_ptr = as_global_ptr(LSE, fx.Float32)
+        if const_expr(FUSED_COMBINE):
+            o_final_ptr = as_global_ptr(O_FINAL, elem_dtype)
+            lse_final_ptr = as_global_ptr(LSE_FINAL, fx.Float32)
+            split_counter_ptr = as_global_ptr(SPLIT_COUNTER, fx.Int32)
         sink_ptr = as_global_ptr(SINK, fx.Float32)
         cu_q_ptr = as_global_ptr(CU_SEQLENS_Q, fx.Int32)
         cu_k_ptr = as_global_ptr(CU_SEQLENS_K, fx.Int32)
@@ -517,6 +540,15 @@ def build_fa4_fwd_gfx1201_module(
             ),
             fx.Int32(ptrtoint(lds_kv)),
         )
+        if const_expr(FUSED_COMBINE):
+            lds_f32_ptr = fx.inttoptr(
+                fx.PointerType.get(
+                    fx.Float32.ir_type,
+                    address_space=fx.AddressSpace.Shared,
+                    alignment=4,
+                ),
+                fx.Int32(ptrtoint(lds_kv)),
+            )
 
         def lds_view(offset, width):
             return fx.make_view(
@@ -742,79 +774,138 @@ def build_fa4_fwd_gfx1201_module(
                 v_max_elems * fx.Int64(2),
             )
 
-            # ---- Cooperative global K/V loaders & LDS storers ----
-            def coop_load_k_global(tile_start):
-                tile_start_i64 = fx.Int64(tile_start)
+            k_max_elems_i32 = fx.Int32(k_max_elems)
+            v_max_elems_i32 = fx.Int32(v_max_elems)
+            stride_ks_i32 = fx.Int32(stride_ks)
+            stride_vs_i32 = fx.Int32(stride_vs)
+            FAST_BATCH_K = (not K_NEEDS_GUARD) and ((BLOCK_SIZE % THREADS_PER_ROW_K) == 0)
+            K_BATCH_ROW_STEP = BLOCK_SIZE // THREADS_PER_ROW_K if FAST_BATCH_K else 0
+            FAST_BATCH_V = (not V_NEEDS_GUARD) and ((BLOCK_SIZE % (2 * THREADS_PER_ROW_V)) == 0)
+            V_BATCH_ROW_STEP = (BLOCK_SIZE // (2 * THREADS_PER_ROW_V)) * 2 if FAST_BATCH_V else 0
+
+            k_lds_row0 = tid_i32 // fx.Int32(THREADS_PER_ROW_K)
+            k_lds_lane0 = tid_i32 % fx.Int32(THREADS_PER_ROW_K)
+            k_lds_col0 = k_lds_lane0 * fx.Int32(VEC_WIDTH)
+            v_is_odd_i32 = tid_i32 & fx.Int32(1)
+            v_pair0 = tid_i32 >> fx.Int32(1)
+            v_kv_pair0 = v_pair0 // fx.Int32(THREADS_PER_ROW_V)
+            v_load_lane0 = v_pair0 % fx.Int32(THREADS_PER_ROW_V)
+            v_lds_row0 = v_kv_pair0 * fx.Int32(2) + v_is_odd_i32
+            v_lds_col0 = v_load_lane0 * fx.Int32(VEC_WIDTH)
+
+            # ---- Cooperative global K/V loaders & LDS storers (32-bit FAST_BATCH) ----
+            def coop_load_k_global(tile_start, kv_bound=None):
+                tile_start_i32 = fx.Int32(tile_start)
+                bound_i32 = seq_len_kv_i32 if kv_bound is None else fx.Int32(kv_bound)
                 vecs = []
-                for batch in range_constexpr(NUM_BATCHES_K):
-                    linear_chunk = tid + fx.Int64(batch * BLOCK_SIZE)
-                    lds_row = linear_chunk // THREADS_PER_ROW_K
-                    load_lane = linear_chunk % THREADS_PER_ROW_K
-                    load_col = load_lane * VEC_WIDTH
-                    row_idx = tile_start_i64 + lds_row
-                    in_range = row_idx < seq_len_kv_i64
-                    if const_expr(K_NEEDS_GUARD):
-                        in_range = in_range & (linear_chunk < fx.Int64(NUM_K_CHUNKS))
-                    if const_expr(CHECK_HDIM_QK_OOB):
-                        in_range = in_range & (load_col < fx.Int64(HEAD_DIM_QK))
-                    elem_off = in_range.select(row_idx * stride_ks + load_col, k_max_elems)
-                    vecs.append(_load_global_v8(k_buf_ptr, elem_off))
+                if const_expr(FAST_BATCH_K):
+                    r0 = tile_start_i32 + k_lds_row0
+                    off0 = r0 * stride_ks_i32 + k_lds_col0
+                    step_stride = fx.Int32(K_BATCH_ROW_STEP) * stride_ks_i32
+                    col_ok = (
+                        k_lds_col0 < fx.Int32(HEAD_DIM_QK)
+                        if const_expr(CHECK_HDIM_QK_OOB)
+                        else True
+                    )
+                    for batch in range_constexpr(NUM_BATCHES_K):
+                        row_idx = r0 + fx.Int32(batch * K_BATCH_ROW_STEP)
+                        in_range = (row_idx < bound_i32) & col_ok
+                        raw_off = off0 if const_expr(batch == 0) else (off0 + fx.Int32(batch) * step_stride)
+                        elem_off = in_range.select(raw_off, k_max_elems_i32)
+                        vecs.append(_load_global_v8(k_buf_ptr, elem_off))
+                else:
+                    for batch in range_constexpr(NUM_BATCHES_K):
+                        linear_chunk = tid_i32 + fx.Int32(batch * BLOCK_SIZE)
+                        lds_row = linear_chunk // fx.Int32(THREADS_PER_ROW_K)
+                        load_col = (linear_chunk % fx.Int32(THREADS_PER_ROW_K)) * fx.Int32(VEC_WIDTH)
+                        row_idx = tile_start_i32 + lds_row
+                        in_range = row_idx < bound_i32
+                        if const_expr(K_NEEDS_GUARD):
+                            in_range = in_range & (linear_chunk < fx.Int32(NUM_K_CHUNKS))
+                        if const_expr(CHECK_HDIM_QK_OOB):
+                            in_range = in_range & (load_col < fx.Int32(HEAD_DIM_QK))
+                        elem_off = in_range.select(row_idx * stride_ks_i32 + load_col, k_max_elems_i32)
+                        vecs.append(_load_global_v8(k_buf_ptr, elem_off))
                 return vecs
 
             def coop_store_k_lds(vecs):
                 k_base_i32 = fx.Int32(LDS_K_BASE)
-                for batch in range_constexpr(NUM_BATCHES_K):
-                    linear_chunk_i32 = tid_i32 + fx.Int32(batch * BLOCK_SIZE)
-                    lds_row = linear_chunk_i32 // fx.Int32(THREADS_PER_ROW_K)
-                    load_lane = linear_chunk_i32 % fx.Int32(THREADS_PER_ROW_K)
-                    load_col = load_lane * fx.Int32(VEC_WIDTH)
-                    lds_idx = k_base_i32 + lds_row * fx.Int32(K_STRIDE) + load_col
-                    if const_expr(K_NEEDS_GUARD):
-                        if linear_chunk_i32 < fx.Int32(NUM_K_CHUNKS):
+                if const_expr(FAST_BATCH_K):
+                    lds_base0 = k_base_i32 + k_lds_row0 * fx.Int32(K_STRIDE) + k_lds_col0
+                    for batch in range_constexpr(NUM_BATCHES_K):
+                        lds_store(
+                            lds_base0 + fx.Int32(batch * K_BATCH_ROW_STEP * K_STRIDE),
+                            vecs[batch],
+                        )
+                else:
+                    for batch in range_constexpr(NUM_BATCHES_K):
+                        linear_chunk_i32 = tid_i32 + fx.Int32(batch * BLOCK_SIZE)
+                        lds_row = linear_chunk_i32 // fx.Int32(THREADS_PER_ROW_K)
+                        load_col = (linear_chunk_i32 % fx.Int32(THREADS_PER_ROW_K)) * fx.Int32(VEC_WIDTH)
+                        lds_idx = k_base_i32 + lds_row * fx.Int32(K_STRIDE) + load_col
+                        if const_expr(K_NEEDS_GUARD):
+                            if linear_chunk_i32 < fx.Int32(NUM_K_CHUNKS):
+                                lds_store(lds_idx, vecs[batch])
+                        else:
                             lds_store(lds_idx, vecs[batch])
-                    else:
-                        lds_store(lds_idx, vecs[batch])
 
             # Universal row-pair V loader: adjacent lanes (2k, 2k+1) hold identical d-cols
             # for adjacent KV rows (2r, 2r+1) so shuffle_xor(1, 32) works for EVERY D_v!
-            def coop_load_v_global(tile_start):
-                tile_start_i64 = fx.Int64(tile_start)
-                is_odd_i64 = tid & fx.Int64(1)
+            def coop_load_v_global(tile_start, kv_bound=None):
+                tile_start_i32 = fx.Int32(tile_start)
+                bound_i32 = seq_len_kv_i32 if kv_bound is None else fx.Int32(kv_bound)
                 vecs = []
-                for batch in range_constexpr(NUM_BATCHES_V):
-                    linear_chunk = tid + fx.Int64(batch * BLOCK_SIZE)
-                    pair_idx = linear_chunk >> fx.Int64(1)
-                    kv_pair = pair_idx // THREADS_PER_ROW_V
-                    load_lane = pair_idx % THREADS_PER_ROW_V
-                    lds_row = kv_pair * fx.Int64(2) + is_odd_i64
-                    load_col = load_lane * VEC_WIDTH
-                    row_idx = tile_start_i64 + lds_row
-                    in_range = row_idx < seq_len_kv_i64
-                    if const_expr(V_NEEDS_GUARD):
-                        in_range = in_range & (linear_chunk < fx.Int64(NUM_V_CHUNKS))
-                    if const_expr(CHECK_HDIM_V_OOB):
-                        in_range = in_range & (load_col < fx.Int64(HEAD_DIM_V))
-                    elem_off = in_range.select(row_idx * stride_vs + load_col, v_max_elems)
-                    vecs.append(_load_global_v8(v_buf_ptr, elem_off))
+                if const_expr(FAST_BATCH_V):
+                    r0 = tile_start_i32 + v_lds_row0
+                    off0 = r0 * stride_vs_i32 + v_lds_col0
+                    step_stride = fx.Int32(V_BATCH_ROW_STEP) * stride_vs_i32
+                    col_ok = (
+                        v_lds_col0 < fx.Int32(HEAD_DIM_V)
+                        if const_expr(CHECK_HDIM_V_OOB)
+                        else True
+                    )
+                    for batch in range_constexpr(NUM_BATCHES_V):
+                        row_idx = r0 + fx.Int32(batch * V_BATCH_ROW_STEP)
+                        in_range = (row_idx < bound_i32) & col_ok
+                        raw_off = off0 if const_expr(batch == 0) else (off0 + fx.Int32(batch) * step_stride)
+                        elem_off = in_range.select(raw_off, v_max_elems_i32)
+                        vecs.append(_load_global_v8(v_buf_ptr, elem_off))
+                else:
+                    for batch in range_constexpr(NUM_BATCHES_V):
+                        linear_chunk = tid_i32 + fx.Int32(batch * BLOCK_SIZE)
+                        pair_idx = linear_chunk >> fx.Int32(1)
+                        kv_pair = pair_idx // fx.Int32(THREADS_PER_ROW_V)
+                        load_lane = pair_idx % fx.Int32(THREADS_PER_ROW_V)
+                        lds_row = kv_pair * fx.Int32(2) + v_is_odd_i32
+                        load_col = load_lane * fx.Int32(VEC_WIDTH)
+                        row_idx = tile_start_i32 + lds_row
+                        in_range = row_idx < bound_i32
+                        if const_expr(V_NEEDS_GUARD):
+                            in_range = in_range & (linear_chunk < fx.Int32(NUM_V_CHUNKS))
+                        if const_expr(CHECK_HDIM_V_OOB):
+                            in_range = in_range & (load_col < fx.Int32(HEAD_DIM_V))
+                        elem_off = in_range.select(row_idx * stride_vs_i32 + load_col, v_max_elems_i32)
+                        vecs.append(_load_global_v8(v_buf_ptr, elem_off))
                 return vecs
 
             def coop_store_v_lds_transposed(vecs):
                 """Pack adjacent kv_row pairs via 1-cycle quad shuffle_xor(1, 32) and store V_T[d, kv]."""
                 c_shuf_1 = fx.Int32(1)
                 c_w32 = fx.Int32(WARP_SIZE)
-                c_mask_lo = fx.Int32(0xFFFF)
-                c_mask_hi = fx.Int32(0xFFFF0000)
-                c_shift16 = fx.Int32(16)
                 is_odd_lane = (fx.Int32(lane) & c_shuf_1) != fx.Int32(0)
                 d_half_off = is_odd_lane.select(fx.Int32(4), fx.Int32(0))
                 v_base_i32 = fx.Int32(LDS_V_BASE_I32)
 
                 for batch in range_constexpr(NUM_BATCHES_V):
-                    linear_chunk_i32 = tid_i32 + fx.Int32(batch * BLOCK_SIZE)
-                    pair_idx_i32 = linear_chunk_i32 >> fx.Int32(1)
-                    kv_pair = pair_idx_i32 // fx.Int32(THREADS_PER_ROW_V)
-                    load_lane = pair_idx_i32 % fx.Int32(THREADS_PER_ROW_V)
-                    load_col = load_lane * fx.Int32(VEC_WIDTH)
+                    if const_expr(FAST_BATCH_V):
+                        kv_pair = v_kv_pair0 + fx.Int32(batch * (V_BATCH_ROW_STEP // 2))
+                        load_col = v_lds_col0
+                    else:
+                        linear_chunk_i32 = tid_i32 + fx.Int32(batch * BLOCK_SIZE)
+                        pair_idx_i32 = linear_chunk_i32 >> fx.Int32(1)
+                        kv_pair = pair_idx_i32 // fx.Int32(THREADS_PER_ROW_V)
+                        load_lane = pair_idx_i32 % fx.Int32(THREADS_PER_ROW_V)
+                        load_col = load_lane * fx.Int32(VEC_WIDTH)
 
                     v_i32 = Vec(vecs[batch]).bitcast(fx.Int32)
                     dw0, dw1, dw2, dw3 = v_i32[0], v_i32[1], v_i32[2], v_i32[3]
@@ -890,9 +981,6 @@ def build_fa4_fwd_gfx1201_module(
                 is_odd_i64 = tid & fx.Int64(1)
                 c_shuf_1 = fx.Int32(1)
                 c_w32 = fx.Int32(WARP_SIZE)
-                c_mask_lo = fx.Int32(0xFFFF)
-                c_mask_hi = fx.Int32(0xFFFF0000)
-                c_shift16 = fx.Int32(16)
                 is_odd_lane = (fx.Int32(lane) & c_shuf_1) != fx.Int32(0)
                 d_half_off = is_odd_lane.select(fx.Int32(4), fx.Int32(0))
                 v_base_i32 = fx.Int32(LDS_V_BASE_I32)
@@ -953,9 +1041,7 @@ def build_fa4_fwd_gfx1201_module(
                         fx.ptr_store(w2, lds_i32_ptr + (row0_off + fx.Int32(2 * V_T_STRIDE_I32)))
                         fx.ptr_store(w3, lds_i32_ptr + (row0_off + fx.Int32(3 * V_T_STRIDE_I32)))
 
-            # Single lane-invariant base VGPRs for LDS loads so LLVM folds all
-            # dc / ks / st offsets into 16-bit immediate ds_load_b128 offsets
-            # (eliminating ~30+ LICM-hoisted address VGPRs at D=256!).
+            # Single lane-invariant base VGPR for conflict-free ds_load_b128 + immediate offsets.
             v_lds_lane_base = (
                 fx.Int32(LDS_V_BASE)
                 + lane16_i32 * fx.Int32(V_T_STRIDE)
@@ -1133,18 +1219,16 @@ def build_fa4_fwd_gfx1201_module(
                 *,
                 apply_mask_mod_tile: bool,
                 do_prefetch_k_next: bool,
+                kv_bound=None,
             ):
-                # Stage K tile in LDS and synchronize.
+                # Stage K tile in LDS, launch async V global load BEFORE _lds_barrier()
+                # so V fetch overlaps with LDS store drain + barrier wait + GEMM1 + Softmax!
                 if const_expr(Q_IN_LDS):
                     coop_load_and_store_k_lds_streaming(kv_block_start)
                 else:
                     coop_store_k_lds(k_vecs_cur)
+                    v_vecs_cur = coop_load_v_global(kv_block_start, kv_bound=kv_bound)
                 _lds_barrier()
-
-                # Launch V global load asynchronously — overlaps with GEMM1 + Softmax
-                # (for Q_IN_LDS / D=256, defer & stream V load past GEMM1+Softmax -> 0 VGPR spills).
-                if const_expr(not Q_IN_LDS):
-                    v_vecs_cur = coop_load_v_global(kv_block_start)
 
                 kv_start_i32 = fx.Int32(kv_block_start)
                 wave_has_q = (q_start + wave_q_offset) < active_q_rows
@@ -1398,48 +1482,44 @@ def build_fa4_fwd_gfx1201_module(
                 if const_expr(SHARE_KV_LDS):
                     _lds_barrier()
 
-                # ---- Store V transposed in LDS & synchronize ----
+                # ---- Store V transposed in LDS, launch next K prefetch BEFORE _lds_barrier() ----
                 if const_expr(Q_IN_LDS):
                     coop_load_and_store_v_lds_streaming(kv_block_start)
                 else:
                     coop_store_v_lds_transposed(v_vecs_cur)
-                _lds_barrier()
 
-                # ---- Prefetch next K tile asynchronously (overlaps with GEMM2!) ----
                 k_vecs_next = None
                 if const_expr(do_prefetch_k_next):
                     next_kv_start = fx.Int64(kv_block_start) + fx.Int64(BLOCK_N)
-                    k_vecs_next = coop_load_k_global(next_kv_start)
+                    k_vecs_next = coop_load_k_global(next_kv_start, kv_bound=kv_bound)
 
-                # ---- GEMM2: O += V_T @ P (loop order (pks, st_idx, dc) -> ZERO RAW hazards!) ----
+                _lds_barrier()
+
+                # ---- GEMM2: O += V_T @ P (continuous 2-deep cross-boundary ring buffer!) ----
                 if wave_needs_kv_tile:
                     o_tmp = list(o_accs)
-                    cur_v_pack = _load_v_transposed(0, 0, 0)
-                    for pks in range_constexpr(PV_K_STEPS):
-                        for st_idx in range_constexpr(N_SUB_TILES):
-                            p_cur = p_packs_flat[st_idx * PV_K_STEPS + pks]
-                            for dc in range_constexpr(D_CHUNKS):
-                                next_dc = dc + 1
-                                next_st = st_idx
-                                next_pks = pks
-                                if const_expr(next_dc >= D_CHUNKS):
-                                    next_dc = 0
-                                    next_st = st_idx + 1
-                                if const_expr(next_st >= N_SUB_TILES):
-                                    next_st = 0
-                                    next_pks = pks + 1
-                                has_next = const_expr(next_pks < PV_K_STEPS)
-
-                                if const_expr(has_next):
-                                    next_v_pack = _load_v_transposed(
-                                        next_st * K_SUB_N, next_pks, next_dc
-                                    )
-
-                                o_tmp[dc] = wmma_acc(cur_v_pack, p_cur, o_tmp[dc])
-
-                                rocdl.sched_barrier(0)
-                                if const_expr(has_next):
-                                    cur_v_pack = next_v_pack
+                    steps = [
+                        (pks, st_idx, dc)
+                        for pks in range_constexpr(PV_K_STEPS)
+                        for st_idx in range_constexpr(N_SUB_TILES)
+                        for dc in range_constexpr(D_CHUNKS)
+                    ]
+                    PREF_DEPTH = min(2, len(steps))
+                    v_ring = [
+                        _load_v_transposed(steps[i][1] * K_SUB_N, steps[i][0], steps[i][2])
+                        for i in range_constexpr(PREF_DEPTH)
+                    ]
+                    for i in range_constexpr(len(steps)):
+                        pks, st_idx, dc = steps[i]
+                        p_cur = p_packs_flat[st_idx * PV_K_STEPS + pks]
+                        o_tmp[dc] = wmma_acc(v_ring[i % PREF_DEPTH], p_cur, o_tmp[dc])
+                        if const_expr(i + PREF_DEPTH < len(steps)):
+                            npks, nst, ndc = steps[i + PREF_DEPTH]
+                            v_ring[i % PREF_DEPTH] = _load_v_transposed(
+                                nst * K_SUB_N, npks, ndc
+                            )
+                        if const_expr((i % 2) == 1 or i + 1 == len(steps)):
+                            rocdl.sched_barrier(0)
                     o_accs = o_tmp
 
                 if const_expr(SHARE_KV_LDS):
@@ -1566,7 +1646,7 @@ def build_fa4_fwd_gfx1201_module(
                     loop_kv_end = kv_tile_max
 
                 if const_expr(PREFETCH_K):
-                    k_vecs_init = coop_load_k_global(loop_kv_start)
+                    k_vecs_init = coop_load_k_global(loop_kv_start, kv_bound=loop_kv_end)
 
                 init_args = [c_neg_large, c_zero_f]
                 for _ in range_constexpr(D_CHUNKS):
@@ -1590,7 +1670,7 @@ def build_fa4_fwd_gfx1201_module(
                     elif const_expr(Q_IN_LDS):
                         k_vecs_cur = None
                     else:
-                        k_vecs_cur = coop_load_k_global(kv_block_start)
+                        k_vecs_cur = coop_load_k_global(kv_block_start, kv_bound=loop_kv_end)
 
                     m_running, l_running, o_accs, k_vecs_next = _process_kv_tile(
                         kv_block_start,
@@ -1600,6 +1680,7 @@ def build_fa4_fwd_gfx1201_module(
                         k_vecs_cur,
                         apply_mask_mod_tile=True,
                         do_prefetch_k_next=PREFETCH_K,
+                        kv_bound=loop_kv_end,
                     )
 
                     yield_args = [m_running, l_running] + o_accs
@@ -1716,6 +1797,176 @@ def build_fa4_fwd_gfx1201_module(
                             )
                         fx.ptr_store(lse_val, lse_ptr + fx.Int64(lse_off))
 
+            if const_expr(FUSED_COMBINE):
+                # Flush all global stores from this split WG into coherent L2 before signaling.
+                rocdl.s_wait_storecnt(0)
+                _lds_barrier()
+
+                if tid_i32 == fx.Int32(0):
+                    llvm_dialect.FenceOp(
+                        llvm_dialect.AtomicOrdering.release, syncscope="agent"
+                    )
+                    old_done = fx.Int32(
+                        fx.atomic_add(split_counter_ptr + block_id, fx.Int32(1))
+                    )
+                    is_last_i32 = (old_done == (num_splits - fx.Int32(1))).select(
+                        fx.Int32(1), fx.Int32(0)
+                    )
+                    fx.ptr_store(is_last_i32, lds_i32_ptr)
+                _lds_barrier()
+
+                do_combine = fx.Int32(fx.ptr_load(lds_i32_ptr)) != fx.Int32(0)
+                if do_combine:
+                    # Invalidate local L0/L1 caches so loads fetch coherent L2 partial results.
+                    llvm_dialect.FenceOp(
+                        llvm_dialect.AtomicOrdering.acquire, syncscope="agent"
+                    )
+                    rem_rows = active_q_rows - q_start
+                    tile_rows = (rem_rows < fx.Int64(BLOCK_M)).select(
+                        rem_rows, fx.Int64(BLOCK_M)
+                    )
+                    num_splits_i64 = fx.Int64(num_splits)
+                    wave_lse_base = fx.Int32(WARP_SIZE) + wave_id_i32 * fx.Int32(WARP_SIZE)
+                    c_zero_v4f32 = Vec.filled(4, 0.0, fx.Float32)
+                    c_exp_mask = fx.Int32(0x7F800000)
+
+                    for r_local in range(wave_id, tile_rows, fx.Int64(NUM_WAVES)):
+                        r_local_i64 = fx.Int64(r_local)
+                        if const_expr(PACK_GQA):
+                            r_packed = q_start + r_local_i64
+                            r_q = r_packed // fx.Int64(GROUP_SIZE)
+                            r_h = kv_head_idx * fx.Int64(GROUP_SIZE) + (
+                                r_packed % fx.Int64(GROUP_SIZE)
+                            )
+                        else:
+                            r_q = q_start + r_local_i64
+                            r_h = q_head_block
+
+                        if const_expr(HAS_CU_Q):
+                            op_row_base = (q_seq_start + r_q) * stride_os + r_h * stride_oh
+                            lp_row_base = r_h * fx.Int64(total_q_tokens) + (q_seq_start + r_q)
+                            of_row_base = (q_seq_start + r_q) * stride_of_s + r_h * stride_of_h
+                        else:
+                            op_row_base = batch_idx * stride_ob + r_q * stride_os + r_h * stride_oh
+                            lp_row_base = (
+                                (batch_idx * num_heads_q_i64 + r_h) * fx.Int64(total_q_tokens)
+                                + r_q
+                            )
+                            of_row_base = (
+                                batch_idx * stride_of_b + r_q * stride_of_s + r_h * stride_of_h
+                            )
+
+                        # Pass 1: 32 lanes load LSE_PARTIAL[0..num_splits-1] in parallel,
+                        # filter -inf/NaN via bitwise exponent check (immune to fast-math ninf),
+                        # cache into wave-local LDS slice, and reduce lse_max across Wave32.
+                        lane_in_splits = lane < num_splits_i64
+                        safe_s = lane_in_splits.select(lane, fx.Int64(0))
+                        lse_raw = fx.Float32(
+                            fx.ptr_load(lse_ptr + (lp_row_base + safe_s * stride_lse_split))
+                        )
+                        lse_bits = lse_raw.bitcast(fx.Int32)
+                        lse_is_finite = (lse_bits & c_exp_mask) != c_exp_mask
+                        lse_valid = lane_in_splits & lse_is_finite & (lse_raw > c_empty_thresh)
+                        lse_safe = lse_valid.select(lse_raw, c_neg_large)
+                        fx.ptr_store(lse_safe, lds_f32_ptr + (wave_lse_base + fx.Int32(lane)))
+
+                        lse_max = lse_safe
+                        for xor_mask in (16, 8, 4, 2, 1):
+                            peer_m = fx.Float32(lse_max).shuffle_xor(
+                                fx.Int32(xor_mask), width_i32
+                            )
+                            lse_max = _fmax(lse_max, peer_m)
+                        rocdl.s_wait_dscnt(0)
+
+                        row_has_valid = lse_max > c_empty_thresh
+
+                        # Pass 2: deterministic split order weighted sum from hot L2 cache.
+                        acc_init = [c_zero_f] + [
+                            c_zero_v4f32 for _ in range_constexpr(COMBINE_ITERS_D)
+                        ]
+                        sum_w_final = c_zero_f
+                        accs_final = [
+                            c_zero_v4f32 for _ in range_constexpr(COMBINE_ITERS_D)
+                        ]
+                        if row_has_valid:
+                            for s, st in range(
+                                fx.Int64(0), num_splits_i64, fx.Int64(1), init=acc_init
+                            ):
+                                s_i64 = fx.Int64(s)
+                                sum_w = st[0]
+                                accs = [
+                                    st[1 + ci] for ci in range_constexpr(COMBINE_ITERS_D)
+                                ]
+                                lse_s = fx.Float32(
+                                    fx.ptr_load(
+                                        lds_f32_ptr + (wave_lse_base + fx.Int32(s_i64))
+                                    )
+                                )
+                                split_valid = lse_s > c_empty_thresh
+                                if split_valid:
+                                    w = fx.exp2((lse_s - lse_max) * c_log2e, fastmath="fast")
+                                    sum_w = sum_w + w
+                                    w_vec = Vec.from_elements([w], fx.Float32).broadcast_to(4)
+                                    split_op_base = op_row_base + s_i64 * stride_o_split
+                                    new_accs = []
+                                    for ci in range_constexpr(COMBINE_ITERS_D):
+                                        chunk_idx = lane + fx.Int64(ci * WARP_SIZE)
+                                        d_off = chunk_idx * fx.Int64(4)
+                                        if const_expr(COMBINE_NEEDS_D_GUARD):
+                                            d_valid = chunk_idx < fx.Int64(COMBINE_NUM_D4)
+                                            safe_off = d_valid.select(d_off, fx.Int64(0))
+                                        else:
+                                            safe_off = d_off
+                                        val_v = Vec(
+                                            fx.make_view(
+                                                fx.add_offset(
+                                                    o_elem_ptr, split_op_base + safe_off
+                                                ),
+                                                fx.make_layout(4, 1),
+                                            ).load()
+                                        )
+                                        new_accs.append(accs[ci] + val_v * w_vec)
+                                    accs = new_accs
+                                acc_res = yield [sum_w] + accs
+                            sum_w_final = acc_res[0]
+                            accs_final = [
+                                acc_res[1 + ci] for ci in range_constexpr(COMBINE_ITERS_D)
+                            ]
+
+                        row_ok = row_has_valid & (sum_w_final > c_zero_f)
+                        safe_sum = row_ok.select(sum_w_final, c_one_f)
+                        inv_sum = row_ok.select(c_one_f / safe_sum, c_zero_f)
+                        inv_vec = Vec.from_elements([inv_sum], fx.Float32).broadcast_to(4)
+
+                        for ci in range_constexpr(COMBINE_ITERS_D):
+                            chunk_idx = lane + fx.Int64(ci * WARP_SIZE)
+                            d_off = chunk_idx * fx.Int64(4)
+                            norm_v = accs_final[ci] * inv_vec
+                            out_v = Vec(norm_v).to(elem_dtype)
+                            if const_expr(COMBINE_NEEDS_D_GUARD):
+                                if chunk_idx < fx.Int64(COMBINE_NUM_D4):
+                                    fx.make_view(
+                                        fx.add_offset(o_final_ptr, of_row_base + d_off),
+                                        fx.make_layout(4, 1),
+                                    ).store(out_v)
+                            else:
+                                fx.make_view(
+                                    fx.add_offset(o_final_ptr, of_row_base + d_off),
+                                    fx.make_layout(4, 1),
+                                ).store(out_v)
+
+                        if const_expr(WRITE_FINAL_LSE):
+                            if lane == fx.Int64(0):
+                                lse_out = row_ok.select(
+                                    lse_max + fx.log2(safe_sum, fastmath="fast") * c_ln2,
+                                    c_neg_inf,
+                                )
+                                fx.ptr_store(lse_out, lse_final_ptr + lp_row_base)
+
+                    _lds_barrier()
+                    if tid_i32 == fx.Int32(0):
+                        fx.ptr_store(fx.Int32(0), split_counter_ptr + block_id)
+
         if const_expr(HAS_VARLEN_Q):
             if q_tile_active:
                 _run_workgroup_body()
@@ -1729,6 +1980,9 @@ def build_fa4_fwd_gfx1201_module(
         V: fx.Tensor,
         O: fx.Tensor,
         LSE: fx.Tensor,
+        O_FINAL: fx.Tensor,
+        LSE_FINAL: fx.Tensor,
+        SPLIT_COUNTER: fx.Tensor,
         SINK: fx.Tensor,
         CU_SEQLENS_Q: fx.Tensor,
         CU_SEQLENS_K: fx.Tensor,
@@ -1766,6 +2020,9 @@ def build_fa4_fwd_gfx1201_module(
         stride_oh: fx.Int64,
         stride_o_split: fx.Int64,
         stride_lse_split: fx.Int64,
+        stride_of_b: fx.Int64,
+        stride_of_s: fx.Int64,
+        stride_of_h: fx.Int64,
         sp_mc_sb: fx.Int64,
         sp_mc_sh: fx.Int64,
         sp_mc_sm: fx.Int64,
@@ -1818,6 +2075,9 @@ def build_fa4_fwd_gfx1201_module(
             V,
             O,
             LSE,
+            O_FINAL,
+            LSE_FINAL,
+            SPLIT_COUNTER,
             SINK,
             CU_SEQLENS_Q,
             CU_SEQLENS_K,
@@ -1854,6 +2114,9 @@ def build_fa4_fwd_gfx1201_module(
             stride_oh,
             stride_o_split,
             stride_lse_split,
+            stride_of_b,
+            stride_of_s,
+            stride_of_h,
             sp_mc_sb,
             sp_mc_sh,
             sp_mc_sm,
@@ -1917,15 +2180,17 @@ def get_cached_fa4_fwd_gfx1201(
     has_seqused_q: bool,
     has_seqused_k: bool,
     split_kv: bool,
-    score_mod: Optional[Callable],
-    mask_mod: Optional[Callable],
-    aux_tensor_specs: Tuple[Tuple[str, int], ...],
-    aux_scalar_specs: Tuple[str, ...],
-    has_block_sparse: bool,
-    has_full_blocks: bool,
-    sparse_block_m: int,
-    sparse_block_n: int,
-    sparse_uses_kv_head: bool,
+    fused_combine: bool = False,
+    write_final_lse: bool = False,
+    score_mod: Optional[Callable] = None,
+    mask_mod: Optional[Callable] = None,
+    aux_tensor_specs: Tuple[Tuple[str, int], ...] = (),
+    aux_scalar_specs: Tuple[str, ...] = (),
+    has_block_sparse: bool = False,
+    has_full_blocks: bool = False,
+    sparse_block_m: int = 0,
+    sparse_block_n: int = 0,
+    sparse_uses_kv_head: bool = False,
 ):
     from ..cache_utils import get_persistent_launcher
 
@@ -1953,6 +2218,8 @@ def get_cached_fa4_fwd_gfx1201(
         has_seqused_q,
         has_seqused_k,
         split_kv,
+        fused_combine,
+        write_final_lse,
         score_mod,
         mask_mod,
         aux_tensor_specs,
@@ -1993,6 +2260,8 @@ def get_cached_fa4_fwd_gfx1201(
             has_seqused_q=has_seqused_q,
             has_seqused_k=has_seqused_k,
             split_kv=split_kv,
+            fused_combine=fused_combine,
+            write_final_lse=write_final_lse,
             score_mod=score_mod,
             mask_mod=mask_mod,
             aux_tensor_specs=aux_tensor_specs,
@@ -2649,6 +2918,25 @@ def run_fa4_fwd_gfx1201(
             bm = int(sel_cfg.block_m)
             bn = int(sel_cfg.block_n)
             wpe = int(sel_cfg.waves_per_eu)
+            if pack_gqa is None:
+                use_pack_gqa = bool(sel_cfg.pack_gqa) and (group_size > 1) and (not has_bs)
+            if use_pack_gqa and has_bs:
+                use_pack_gqa = (
+                    sp_uses_kv_head
+                    and (bm % group_size == 0)
+                    and (sp_bm % (bm // group_size) == 0)
+                )
+            if has_bs:
+                q_toks_per_tile = (bm // group_size) if use_pack_gqa else bm
+                if sp_bm < q_toks_per_tile or sp_bm % q_toks_per_tile != 0:
+                    raise ValueError(
+                        f"block_sparse_tensors block_size[0]={sp_bm} must be a multiple of "
+                        f"kernel Q tokens/tile ({q_toks_per_tile})"
+                    )
+                if sp_bn < bn or sp_bn % bn != 0:
+                    raise ValueError(
+                        f"block_sparse_tensors block_size[1]={sp_bn} must be a multiple of kernel block_n ({bn})"
+                    )
     else:
         eff_num_splits = num_splits_req
 
@@ -2670,9 +2958,52 @@ def run_fa4_fwd_gfx1201(
             else torch.empty(out_shape, dtype=q.dtype, device=q.device)
         )
 
+    dummy_i32 = get_dummy_i32(q.device)
+    dummy_f32 = get_dummy_f32(q.device)
+    raw_stream = current_raw_stream(dev_idx)
+
+    if has_cu_q:
+        stride_of_b, stride_of_s, stride_of_h = 0, out_final.stride(0), out_final.stride(1)
+    else:
+        stride_of_b, stride_of_s, stride_of_h = (
+            out_final.stride(0),
+            out_final.stride(1),
+            out_final.stride(2),
+        )
+
+    use_fused_combine = False
+    split_counter_t = dummy_i32
+    lse_final_t = dummy_f32
+
     if use_split_kv:
-        out_partial = torch.empty((eff_num_splits, *out_shape), dtype=torch.float32, device=q.device)
-        lse_partial = torch.empty((eff_num_splits, *lse_shape), dtype=torch.float32, device=q.device)
+        if use_pack_gqa:
+            num_q_tiles = (max_seqlen_q * group_size + bm - 1) // bm
+            num_tiles = batch * num_q_tiles * num_heads_kv
+        else:
+            num_q_tiles = (max_seqlen_q + bm - 1) // bm
+            num_tiles = batch * num_q_tiles * num_heads_q
+
+        ws = get_split_kv_workspace(
+            q.device,
+            raw_stream,
+            num_splits=eff_num_splits,
+            out_shape=out_shape,
+            lse_shape=lse_shape,
+            num_tiles=num_tiles,
+        )
+        if ws is not None:
+            out_partial, lse_partial, split_counter_t = ws
+            use_fused_combine = True
+            if return_lse:
+                lse_final_t = torch.empty(lse_shape, dtype=torch.float32, device=q.device)
+        else:
+            out_partial = torch.empty(
+                (eff_num_splits, *out_shape), dtype=torch.float32, device=q.device
+            )
+            lse_partial = torch.empty(
+                (eff_num_splits, *lse_shape), dtype=torch.float32, device=q.device
+            )
+
         o_kernel_t = out_partial
         lse_kernel_t = lse_partial
         stride_o_split = out_partial.stride(0)
@@ -2690,20 +3021,12 @@ def run_fa4_fwd_gfx1201(
         lse_kernel_t = (
             torch.empty(lse_shape, dtype=torch.float32, device=q.device)
             if return_lse
-            else get_dummy_f32(q.device)
+            else dummy_f32
         )
         stride_o_split = 0
         stride_lse_split = 0
-        if has_cu_q:
-            stride_ob, stride_os, stride_oh = 0, out_final.stride(0), out_final.stride(1)
-        else:
-            stride_ob, stride_os, stride_oh = (
-                out_final.stride(0),
-                out_final.stride(1),
-                out_final.stride(2),
-            )
+        stride_ob, stride_os, stride_oh = stride_of_b, stride_of_s, stride_of_h
 
-    dummy_i32 = get_dummy_i32(q.device)
     cu_q_t = cu_seqlens_q if has_cu_q else dummy_i32
     cu_k_t = cu_seqlens_k if has_cu_k else dummy_i32
     su_q_t = seqused_q if has_su_q else dummy_i32
@@ -2734,6 +3057,8 @@ def run_fa4_fwd_gfx1201(
         has_seqused_q=has_su_q,
         has_seqused_k=has_su_k,
         split_kv=use_split_kv,
+        fused_combine=use_fused_combine,
+        write_final_lse=bool(use_fused_combine and return_lse),
         score_mod=score_mod,
         mask_mod=mask_mod,
         aux_tensor_specs=aux_tensor_specs,
@@ -2751,6 +3076,9 @@ def run_fa4_fwd_gfx1201(
         v,
         o_kernel_t,
         lse_kernel_t,
+        out_final,
+        lse_final_t,
+        split_counter_t,
         sink_f32,
         cu_q_t,
         cu_k_t,
@@ -2788,26 +3116,32 @@ def run_fa4_fwd_gfx1201(
         stride_oh,
         stride_o_split,
         stride_lse_split,
+        stride_of_b,
+        stride_of_s,
+        stride_of_h,
         *sp_strides,
         sm_scale,
         softcap_f if has_softcap else 1.0,
         win_left_i32,
         win_right_i32,
-        stream=fx.Stream(current_raw_stream(dev_idx)),
+        stream=fx.Stream(raw_stream),
     )
 
     if use_split_kv:
-        out_final, lse_final = run_fa4_combine_gfx1201(
-            out_partial,
-            lse_partial,
-            out=out_final,
-            out_dtype=q.dtype,
-            cu_seqlens=cu_seqlens_q if has_cu_q else None,
-            seqused=seqused_q if has_su_q else None,
-            max_seqlen_q=max_seqlen_q,
-            return_lse=return_lse,
-            lse_layout="hq" if has_cu_q else "bhq",
-        )
+        if use_fused_combine:
+            lse_final = lse_final_t if return_lse else None
+        else:
+            out_final, lse_final = run_fa4_combine_gfx1201(
+                out_partial,
+                lse_partial,
+                out=out_final,
+                out_dtype=q.dtype,
+                cu_seqlens=cu_seqlens_q if has_cu_q else None,
+                seqused=seqused_q if has_su_q else None,
+                max_seqlen_q=max_seqlen_q,
+                return_lse=return_lse,
+                lse_layout="hq" if has_cu_q else "bhq",
+            )
     else:
         lse_final = lse_kernel_t if return_lse else None
 

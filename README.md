@@ -22,7 +22,7 @@
 
 - **API parity with `flash_attn.cute`**: `flash_attn_func`, `flash_attn_varlen_func`, `flash_attn_bwd`, `flash_attn_combine`, `FwdConfig`, `BwdConfig`, `TensorwiseScales`, `BlockSparseTensorsTorch`, `create_block_sparse_tensors`.
 - **Precision & Head Dimensions**: BF16, FP16, and native **OCP FP8 E4M3FN** forward (`2×` WMMA peak); symmetric and asymmetric head dims (`64, 72, 80, 96, 128, 192/128 MLA, 256`, multiples of 8 up to 256).
-- **Attention Variants**: MHA / GQA / MQA (with `pack_gqa`), bottom-right causal cross-attention, sliding window `(left, right)`, `softcap`, `learnable_sink`, `return_lse`, packed ragged varlen (`cu_seqlens_q/k`, `seqused_q/k`), and Split-KV decode (`num_splits=0` auto or explicit).
+- **Attention Variants**: MHA / GQA / MQA (with `pack_gqa`), bottom-right causal cross-attention, sliding window `(left, right)`, `softcap`, `learnable_sink`, `return_lse`, packed ragged varlen (`cu_seqlens_q/k`, `seqused_q/k`), and single-launch atomic-ticket fused Split-KV decode (`num_splits=0` auto or explicit, BF16/FP16 & FP8).
 - **FlexAttention Hooks & Block Sparsity**: Python-traced FlyDSL `score_mod`, `score_mod_bwd`, `mask_mod` (with `aux_tensors` / `aux_scalars`), and CSR `block_sparse_tensors`.
 - **Full Training Backward Pass**: 3-stage FlyDSL backward (`preprocess` + deterministic zero-atomic two-role `dK/dV` & `dQ` + optional fused atomic 5-GEMM + `postprocess`) wired into PyTorch autograd.
 - **Zero Cold-Start Overhead**: Persistent disk AOT ELF/HSACO cache (`~/.cache/fa4_amd/`, overridable via `FA4_AMD_CACHE_DIR`) reloading compiled kernels in **~6 ms** across process restarts, plus `fa4-amd-precompile` CLI.
@@ -102,47 +102,53 @@ Measured on **AMD Radeon AI PRO R9700** (`gfx1201`, 64 CUs / 32 WGPs, 32 GB GDDR
 
 | Workload | Shape (`B, S, Hq/Hkv, D`) | Causal | `fa4-amd` (ms / TF) | `%Peak` | vs `aiter` Base | vs PyTorch SDPA |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| `llm-2k-d128` | `2, 2048, 32/32, 128` | Yes | 0.730 ms · **94.1 TF** | 61.1% | **1.08×** | **1.27×** |
-| `llm-4k-d128` | `1, 4096, 32/32, 128` | Yes | 1.557 ms · **88.3 TF** | 57.3% | **1.08×** | **1.27×** |
-| `llm-8k-d128` | `1, 8192, 16/16, 128` | Yes | 3.029 ms · **90.7 TF** | 58.9% | **1.09×** | **1.23×** |
-| `gqa4-4k-d128` | `1, 4096, 32/8, 128` | Yes | 1.541 ms · **89.2 TF** | 57.9% | — | **1.22×** |
-| `gqa4-8k-d128` | `1, 8192, 32/8, 128` | Yes | 5.931 ms · **92.7 TF** | 60.2% | — | **1.24×** |
-| `llm-2k-d128` | `2, 2048, 32/32, 128` | No | 1.359 ms · **101.2 TF** | 65.7% | **1.06×** | **1.12×** |
-| `dit-4k-d128` | `1, 4096, 24/24, 128` | No | 2.851 ms · **72.3 TF** | 47.0% | **1.07×** | **1.15×** |
-| `dit-2k-d64` | `1, 2048, 38/38, 64` | No | 0.437 ms · **93.4 TF** | 60.6% | **1.02×** | **1.24×** |
+| `llm-2k-d128` | `2, 2048, 32/32, 128` | Yes | 0.662 ms · **103.7 TF** | 67.4% | **1.14×** | **1.29×** |
+| `llm-4k-d128` | `1, 4096, 32/32, 128` | Yes | 1.377 ms · **99.8 TF** | 64.8% | **1.14×** | **1.28×** |
+| `llm-8k-d128` | `1, 8192, 16/16, 128` | Yes | 2.747 ms · **100.1 TF** | 65.0% | **1.15×** | **1.29×** |
+| `gqa4-2k-d128` | `2, 2048, 32/8, 128` | Yes | 0.604 ms · **113.9 TF** | 73.9% | — | **1.29×** |
+| `gqa4-4k-d128` | `1, 4096, 32/8, 128` | Yes | 1.356 ms · **101.3 TF** | 65.8% | — | **1.28×** |
+| `gqa4-8k-d128` | `1, 8192, 32/8, 128` | Yes | 5.528 ms · **99.4 TF** | 64.6% | — | **1.29×** |
+| `llm-2k-d128` | `2, 2048, 32/32, 128` | No | 1.324 ms · **103.8 TF** | 67.4% | **1.12×** | **1.19×** |
+| `dit-4k-d128` | `1, 4096, 24/24, 128` | No | 2.016 ms · **102.3 TF** | 66.4% | **1.12×** | **1.20×** |
+| `dit-2k-d64` | `1, 2048, 38/38, 64` | No | 0.388 ms · **105.2 TF** | 68.3% | **1.04×** | **1.25×** |
+| `dit-2k-d64` | `1, 2048, 38/38, 64` | Yes | 0.214 ms · **95.3 TF** | 61.9% | **1.04×** | **1.26×** |
 
-### 2. Native FP8 E4M3FN vs BF16 Forward (Cosine Similarity `>= 0.999` vs FP32)
+### 2. Native FP8 E4M3FN vs BF16 Forward (Cosine Similarity `>= 0.9997` vs FP32)
 
 | Workload | Causal | BF16 (`fa4-amd`) | FP8 (`fa4-amd`) | `%FP8 Peak` | Speedup vs BF16 |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| `llm-2k-d128` | Yes | 0.639 ms · 107.5 TF | 0.385 ms · **178.4 TF** | 57.9% | **1.66×** |
-| `llm-4k-d128` | Yes | 1.314 ms · 104.6 TF | 0.778 ms · **176.6 TF** | 57.3% | **1.69×** |
-| `llm-8k-d128` | Yes | 2.879 ms · 95.5 TF | 1.658 ms · **165.8 TF** | 53.8% | **1.74×** |
-| `dit-4k-d128` | No | 2.116 ms · 97.4 TF | 1.231 ms · **167.4 TF** | 54.4% | **1.72×** |
-| `dit-2k-d64` | No | 0.434 ms · 94.1 TF | 0.267 ms · **152.9 TF** | 49.6% | **1.63×** |
-| `gqa4-4k-d128` | Yes | 1.410 ms · 97.5 TF | 0.854 ms · **161.0 TF** | 52.3% | **1.65×** |
+| `llm-2k-d128` | Yes | 0.619 ms · 111.0 TF | 0.387 ms · **177.8 TF** | 57.7% | **1.60×** |
+| `llm-4k-d128` | Yes | 1.187 ms · 115.8 TF | 0.741 ms · **185.4 TF** | 60.2% | **1.60×** |
+| `llm-8k-d128` | Yes | 2.795 ms · 98.3 TF | 1.675 ms · **164.1 TF** | 53.3% | **1.67×** |
+| `dit-4k-d128` | No | 2.028 ms · 101.7 TF | 1.245 ms · **165.6 TF** | 53.8% | **1.63×** |
+| `dit-2k-d64` | No | 0.409 ms · 99.7 TF | 0.258 ms · **157.8 TF** | 51.2% | **1.58×** |
+| `gqa4-4k-d128` | Yes | 1.169 ms · 117.6 TF | 0.748 ms · **183.8 TF** | 59.7% | **1.56×** |
 
-### 3. Split-KV LLM Decode (`S_q = 1`, BF16 GQA4) & Extended Modes
+### 3. Single-Launch Fused Split-KV LLM Decode (`S_q = 1`, GQA4) & Extended Modes
 
 | Scenario | Unsplit / Dense | `fa4-amd` Optimized | Speedup | Effective BW / TFLOP/s |
 | :--- | :---: | :---: | :---: | :---: |
-| Decode `B=1, Hkv=8, Skv=8K` | 0.198 ms | **0.076 ms** | **2.60×** | 440.3 GB/s |
-| Decode `B=1, Hkv=8, Skv=16K` | 0.347 ms | **0.128 ms** | **2.72×** | 525.6 GB/s |
-| Decode `B=1, Hkv=8, Skv=32K` | 0.684 ms | **0.232 ms** | **2.94×** | **577.8 GB/s** (90.3% peak) |
-| Decode `B=1, Hkv=4, Skv=16K` | 0.382 ms | **0.079 ms** | **4.82×** | 424.5 GB/s |
-| Block-Sparse Doc (`8×512` @ 4K) | 2.391 ms | **0.270 ms** | **8.84×** | — |
-| Asymmetric MLA `192×128` (2K causal) | — | **0.222 ms** | — | **96.9 TF** |
+| BF16 Decode `B=1, Hkv=8, Skv=8K` | 0.159 ms | **0.082 ms** | **1.93×** | 407.7 GB/s |
+| BF16 Decode `B=1, Hkv=8, Skv=16K` | 0.298 ms | **0.126 ms** | **2.35×** | 530.9 GB/s |
+| BF16 Decode `B=1, Hkv=8, Skv=32K` | 0.583 ms | **0.230 ms** | **2.53×** | **582.5 GB/s** (91.0% peak) |
+| BF16 Decode `B=1, Hkv=4, Skv=16K` | 0.301 ms | **0.077 ms** | **3.90×** | 434.7 GB/s |
+| BF16 Decode `B=4, Hkv=4, Skv=16K` | 0.304 ms | **0.231 ms** | **1.32×** | **581.7 GB/s** (90.9% peak) |
+| FP8 Decode `B=1, Hkv=8, Skv=16K` | — | **0.075 ms** | — | 450.0 GB/s (1.70× vs BF16) |
+| FP8 Decode `B=1, Hkv=8, Skv=32K` | — | **0.127 ms** | — | **528.6 GB/s** (1.81× vs BF16) |
+| Block-Sparse Doc (`8×512` @ 4K) | 2.444 ms | **0.293 ms** | **8.35×** | — |
+| Asymmetric MLA `192×128` (2K causal) | — | **0.202 ms** | — | **106.6 TF** |
+| Large Head Dim `D=256` (2K causal) | — | **0.623 ms** | — | **55.2 TF** |
 
 ### 4. Training Backward Pass (BF16, `fa4-amd` vs PyTorch SDPA AOTriton)
 
 | Workload | Shape (`B, S, Hq/Hkv, D`) | Causal | PyTorch SDPA | `fa4-amd` (`fa4_auto`) | `%Peak` | Speedup vs SDPA |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| `gqa4-2k-d128-c` | `2, 2048, 32/8, 128` | Yes | 3.969 ms · 43.3 TF | 2.343 ms · **73.3 TF** | 47.6% | **1.69×** |
-| `gqa4-4k-d128-c` | `1, 4096, 32/8, 128` | Yes | 7.345 ms · 46.8 TF | 4.329 ms · **79.4 TF** | 51.5% | **1.70×** |
-| `mha-2k-d128-c` | `2, 2048, 32/32, 128` | Yes | 3.727 ms · 46.1 TF | 2.363 ms · **72.7 TF** | 47.2% | **1.58×** |
-| `mha-4k-d128-c` | `1, 4096, 32/32, 128` | Yes | 6.710 ms · 51.2 TF | 4.262 ms · **80.6 TF** | 52.3% | **1.57×** |
-| `mha-2k-d128-nc` | `2, 2048, 32/32, 128` | No | 6.306 ms · 54.5 TF | 4.375 ms · **78.5 TF** | 51.0% | **1.44×** |
-| `gqa4-2k-d64-c` | `2, 2048, 32/8, 64` | Yes | 1.872 ms · 45.9 TF | 1.218 ms · **70.5 TF** | 45.8% | **1.54×** |
+| `gqa4-2k-d128-c` | `2, 2048, 32/8, 128` | Yes | 3.812 ms · 45.1 TF | 2.247 ms · **76.5 TF** | 49.6% | **1.70×** |
+| `gqa4-4k-d128-c` | `1, 4096, 32/8, 128` | Yes | 7.123 ms · 48.2 TF | 4.228 ms · **81.3 TF** | 52.8% | **1.68×** |
+| `mha-2k-d128-c` | `2, 2048, 32/32, 128` | Yes | 3.534 ms · 48.6 TF | 2.235 ms · **76.9 TF** | 49.9% | **1.58×** |
+| `mha-4k-d128-c` | `1, 4096, 32/32, 128` | Yes | 6.504 ms · 52.8 TF | 4.162 ms · **82.6 TF** | 53.6% | **1.56×** |
+| `mha-2k-d128-nc` | `2, 2048, 32/32, 128` | No | 6.102 ms · 56.3 TF | 4.325 ms · **79.5 TF** | 51.6% | **1.41×** |
+| `gqa4-2k-d64-c` | `2, 2048, 32/8, 64` | Yes | 1.686 ms · 51.0 TF | 1.148 ms · **74.8 TF** | 48.6% | **1.47×** |
 
 ---
 

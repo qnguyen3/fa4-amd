@@ -80,7 +80,9 @@ def _time_interleaved(
         order = names[shift:] + names[:shift]
         for name in order:
             if flush_buf is not None:
-                flush_buf.zero_()
+                # Read-evict 64 MB L3 cleanly (zero_() leaves dirty lines that
+                # write back during the timed kernel).
+                _ = flush_buf.sum()
             s = torch.cuda.Event(enable_timing=True)
             e = torch.cuda.Event(enable_timing=True)
             s.record()
@@ -202,7 +204,7 @@ def main() -> None:
     flush_buf = (
         None
         if args.no_flush
-        else torch.empty(_L3_FLUSH_BYTES, dtype=torch.uint8, device="cuda")
+        else torch.ones(_L3_FLUSH_BYTES // 4, dtype=torch.int32, device="cuda")
     )
 
     print(

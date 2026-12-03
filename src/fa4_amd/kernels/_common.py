@@ -31,6 +31,18 @@ _DUMMY_LOCK = threading.Lock()
 _DUMMY_F32_BY_DEVICE: dict[int, object] = {}
 _DUMMY_I32_BY_DEVICE: dict[int, object] = {}
 
+# Fused single-launch Split-KV atomic-ticket combine workspace constants.
+FUSED_COMBINE_MAX_SPLITS = 32
+_SPLIT_KV_MAX_O_ELEMS = 2 * 1024 * 1024   # 8 MiB float32 partial O
+_SPLIT_KV_MAX_LSE_ELEMS = 128 * 1024      # 512 KiB float32 partial LSE
+_SPLIT_KV_MAX_TILES = 16 * 1024           # 64 KiB int32 atomic counters
+_SPLIT_KV_MAX_STREAMS = 32
+_SPLIT_KV_GRAPH_CTR_SLOTS = 8
+_SPLIT_KV_WS_LOCK = threading.Lock()
+_SPLIT_KV_WS: dict[tuple[int, int], tuple[object, object, object]] = {}
+_SPLIT_KV_GRAPH_CTR_BANK: dict[int, list[object]] = {}
+_SPLIT_KV_GRAPH_CTR_NEXT: dict[int, int] = {}
+
 
 def buf_base_i64(base):
     """Return i64 base address of a FlyDSL tensor/memref/pointer argument."""
@@ -191,6 +203,27 @@ def get_dummy_f32(device):
         return t
 
 
+def _ensure_graph_counter_bank(device, dev_idx: int) -> list[object]:
+    """Ensure the per-device bank of pre-zeroed atomic-ticket counters exists (eager only)."""
+    bank = _SPLIT_KV_GRAPH_CTR_BANK.get(dev_idx)
+    if bank is not None:
+        return bank
+    import torch
+
+    if torch.cuda.is_current_stream_capturing():
+        return []
+    with _SPLIT_KV_WS_LOCK:
+        bank = _SPLIT_KV_GRAPH_CTR_BANK.get(dev_idx)
+        if bank is None:
+            bank = [
+                torch.zeros(_SPLIT_KV_MAX_TILES, dtype=torch.int32, device=device)
+                for _ in range(_SPLIT_KV_GRAPH_CTR_SLOTS)
+            ]
+            _SPLIT_KV_GRAPH_CTR_BANK[dev_idx] = bank
+            _SPLIT_KV_GRAPH_CTR_NEXT[dev_idx] = 0
+        return bank
+
+
 def get_dummy_i32(device):
     import torch
 
@@ -200,7 +233,9 @@ def get_dummy_i32(device):
         if t is None:
             t = torch.zeros(1, dtype=torch.int32, device=device)
             _DUMMY_I32_BY_DEVICE[idx] = t
-        return t
+    if idx not in _SPLIT_KV_GRAPH_CTR_BANK:
+        _ensure_graph_counter_bank(device, idx)
+    return t
 
 
 def current_raw_stream(device_index: int) -> int:
@@ -210,6 +245,86 @@ def current_raw_stream(device_index: int) -> int:
     if getter is not None:
         return getter(device_index)
     return torch.cuda.current_stream(device_index).cuda_stream
+
+
+def get_split_kv_workspace(
+    device,
+    stream_ptr: int,
+    *,
+    num_splits: int,
+    out_shape: tuple[int, ...],
+    lse_shape: tuple[int, ...],
+    num_tiles: int,
+):
+    """Return ``(out_partial, lse_partial, split_counter)`` for fused Split-KV combine.
+
+    Returns ``None`` when ``num_splits > FUSED_COMBINE_MAX_SPLITS`` or the partial
+    buffers exceed the workspace cap, signalling the caller to fall back to the
+    2-kernel ``run_fa4_combine_gfx1201`` path.
+
+    - In eager mode: reuses a pre-allocated, pre-zeroed per-``(device, stream)``
+      workspace with zero runtime allocations and zero ``zero_()`` kernel launches
+      (the last finishing split resets ``split_counter[block_id] = 0`` in-kernel).
+    - During HIP Graph capture: allocates graph-pool-private buffers so concurrent
+      graphs and stream replays are 100% isolated and bit-identical to eager mode.
+    """
+    if num_splits <= 1 or num_splits > FUSED_COMBINE_MAX_SPLITS or num_tiles <= 0:
+        return None
+
+    o_single = 1
+    for d in out_shape:
+        o_single *= int(d)
+    lse_single = 1
+    for d in lse_shape:
+        lse_single *= int(d)
+    o_elems = num_splits * o_single
+    lse_elems = num_splits * lse_single
+
+    if (
+        o_elems > _SPLIT_KV_MAX_O_ELEMS
+        or lse_elems > _SPLIT_KV_MAX_LSE_ELEMS
+        or num_tiles > _SPLIT_KV_MAX_TILES
+    ):
+        return None
+
+    import torch
+
+    dev_idx = int(device.index if device.index is not None else torch.cuda.current_device())
+
+    if torch.cuda.is_current_stream_capturing():
+        out_partial = torch.empty((num_splits, *out_shape), dtype=torch.float32, device=device)
+        lse_partial = torch.empty((num_splits, *lse_shape), dtype=torch.float32, device=device)
+        bank = _SPLIT_KV_GRAPH_CTR_BANK.get(dev_idx)
+        if bank:
+            with _SPLIT_KV_WS_LOCK:
+                slot = _SPLIT_KV_GRAPH_CTR_NEXT.get(dev_idx, 0) % len(bank)
+                _SPLIT_KV_GRAPH_CTR_NEXT[dev_idx] = slot + 1
+                counter = bank[slot]
+        else:
+            counter = torch.zeros((num_tiles,), dtype=torch.int32, device=device)
+        return out_partial, lse_partial, counter
+
+    _ensure_graph_counter_bank(device, dev_idx)
+    key = (dev_idx, int(stream_ptr))
+    ws = _SPLIT_KV_WS.get(key)
+    if ws is None:
+        with _SPLIT_KV_WS_LOCK:
+            ws = _SPLIT_KV_WS.get(key)
+            if ws is None:
+                if len(_SPLIT_KV_WS) >= _SPLIT_KV_MAX_STREAMS:
+                    return None
+                o_buf = torch.empty(_SPLIT_KV_MAX_O_ELEMS, dtype=torch.float32, device=device)
+                lse_buf = torch.empty(_SPLIT_KV_MAX_LSE_ELEMS, dtype=torch.float32, device=device)
+                ctr_buf = torch.zeros(_SPLIT_KV_MAX_TILES, dtype=torch.int32, device=device)
+                ws = (o_buf, lse_buf, ctr_buf)
+                _SPLIT_KV_WS[key] = ws
+
+    o_buf, lse_buf, ctr_buf = ws
+    return (
+        o_buf[:o_elems].view((num_splits, *out_shape)),
+        lse_buf[:lse_elems].view((num_splits, *lse_shape)),
+        ctr_buf,
+    )
 
 
 def choose_auto_num_splits(

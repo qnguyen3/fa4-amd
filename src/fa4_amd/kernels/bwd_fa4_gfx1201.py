@@ -1176,24 +1176,26 @@ def build_bwd_dkv_gfx1201_module(
                         in_q = fx.Int32(q_idx) < q_tile_max_i32
                         q_safe = in_q.select(q_idx, fx.Int64(0))
                         if const_expr(HAS_CU_Q):
-                            lse_off = (
+                            lse_off_raw = (
                                 q_head_idx * stride_lse_h
                                 + (q_seq_start + q_safe) * stride_lse_s
                             )
-                            d_off = q_head_idx * fx.Int64(total_q_tokens) + (
+                            d_off_raw = q_head_idx * fx.Int64(total_q_tokens) + (
                                 q_seq_start + q_safe
                             )
                         else:
-                            lse_off = (
+                            lse_off_raw = (
                                 batch_idx * stride_lse_b
                                 + q_head_idx * stride_lse_h
                                 + q_safe * stride_lse_s
                             )
-                            d_off = (
+                            d_off_raw = (
                                 (batch_idx * num_heads_q_i64 + q_head_idx)
                                 * fx.Int64(total_q_tokens)
                                 + q_safe
                             )
+                        lse_off = in_q.select(lse_off_raw, fx.Int64(0))
+                        d_off = in_q.select(d_off_raw, fx.Int64(0))
                         raw_lse_res = in_q.select(
                             fx.Float32(fx.ptr_load(lse_ptr + lse_off)), c_neg_large
                         )
@@ -1236,24 +1238,26 @@ def build_bwd_dkv_gfx1201_module(
                             in_q = q_idx < seq_len_q_i64
                             q_safe = in_q.select(q_idx, fx.Int64(0))
                             if const_expr(HAS_CU_Q):
-                                lse_off = (
+                                lse_off_raw = (
                                     q_head_idx * stride_lse_h
                                     + (q_seq_start + q_safe) * stride_lse_s
                                 )
-                                d_off = q_head_idx * fx.Int64(total_q_tokens) + (
+                                d_off_raw = q_head_idx * fx.Int64(total_q_tokens) + (
                                     q_seq_start + q_safe
                                 )
                             else:
-                                lse_off = (
+                                lse_off_raw = (
                                     batch_idx * stride_lse_b
                                     + q_head_idx * stride_lse_h
                                     + q_safe * stride_lse_s
                                 )
-                                d_off = (
+                                d_off_raw = (
                                     (batch_idx * num_heads_q_i64 + q_head_idx)
                                     * fx.Int64(total_q_tokens)
                                     + q_safe
                                 )
+                            lse_off = in_q.select(lse_off_raw, fx.Int64(0))
+                            d_off = in_q.select(d_off_raw, fx.Int64(0))
                             raw_lse = in_q.select(
                                 fx.Float32(fx.ptr_load(lse_ptr + lse_off)), c_neg_large
                             )
@@ -2795,14 +2799,16 @@ def build_bwd_dq_gfx1201_module(
             if const_expr(HAS_CU_Q):
                 q_row_base = (q_seq_start + q_row_safe) * stride_qs + q_head_idx * stride_qh
                 do_row_base = (q_seq_start + q_row_safe) * stride_dos + q_head_idx * stride_doh
-                lse_off = q_head_idx * stride_lse_h + (q_seq_start + q_row_safe) * stride_lse_s
-                d_off = q_head_idx * fx.Int64(total_q_tokens) + (q_seq_start + q_row_safe)
+                lse_off_raw = q_head_idx * stride_lse_h + (q_seq_start + q_row_safe) * stride_lse_s
+                d_off_raw = q_head_idx * fx.Int64(total_q_tokens) + (q_seq_start + q_row_safe)
             else:
                 q_row_base = batch_idx * stride_qb + q_row_safe * stride_qs + q_head_idx * stride_qh
                 do_row_base = batch_idx * stride_dob + q_row_safe * stride_dos + q_head_idx * stride_doh
-                lse_off = batch_idx * stride_lse_b + q_head_idx * stride_lse_h + q_row_safe * stride_lse_s
-                d_off = (batch_idx * num_heads_q_i64 + q_head_idx) * fx.Int64(total_q_tokens) + q_row_safe
+                lse_off_raw = batch_idx * stride_lse_b + q_head_idx * stride_lse_h + q_row_safe * stride_lse_s
+                d_off_raw = (batch_idx * num_heads_q_i64 + q_head_idx) * fx.Int64(total_q_tokens) + q_row_safe
 
+            lse_off = q_in_bounds.select(lse_off_raw, fx.Int64(0))
+            d_off = q_in_bounds.select(d_off_raw, fx.Int64(0))
             raw_lse = q_in_bounds.select(fx.Float32(fx.ptr_load(lse_ptr + lse_off)), c_neg_large)
             lse_bits = raw_lse.bitcast(fx.Int32)
             lse_nonfinite = (lse_bits & fx.Int32(0x7F800000)) == fx.Int32(0x7F800000)

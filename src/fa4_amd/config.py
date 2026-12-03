@@ -147,26 +147,29 @@ DEFAULT_RDNA4_TUNING_TABLE: Dict[str, Any] = {
             # BF16 / FP16 D=128 LLM & DiT (verified 0 spills on R9700)
             "bf16|dqk128|dv128|c1|medium|gqa0": {"block_m": 256, "block_n": 32, "waves_per_eu": 2, "rescale_threshold": 8.0, "ex2_emu_freq": 0, "prefetch_k": True},
             "bf16|dqk128|dv128|c1|long|gqa0": {"block_m": 256, "block_n": 32, "waves_per_eu": 2, "rescale_threshold": 8.0, "ex2_emu_freq": 0, "prefetch_k": True},
-            "bf16|dqk128|dv128|c1|medium|gqa1": {"block_m": 256, "block_n": 32, "waves_per_eu": 2, "rescale_threshold": 8.0, "ex2_emu_freq": 0, "prefetch_k": True},
-            "bf16|dqk128|dv128|c1|long|gqa1": {"block_m": 256, "block_n": 32, "waves_per_eu": 2, "rescale_threshold": 8.0, "ex2_emu_freq": 0, "prefetch_k": True},
+            "bf16|dqk128|dv128|c1|medium|gqa1": {"block_m": 256, "block_n": 32, "waves_per_eu": 2, "rescale_threshold": 8.0, "ex2_emu_freq": 0, "prefetch_k": True, "pack_gqa": True},
+            "bf16|dqk128|dv128|c1|long|gqa1": {"block_m": 256, "block_n": 32, "waves_per_eu": 2, "rescale_threshold": 8.0, "ex2_emu_freq": 0, "prefetch_k": True, "pack_gqa": False},
             "bf16|dqk128|dv128|c0|medium|gqa0": {"block_m": 256, "block_n": 32, "waves_per_eu": 2, "rescale_threshold": 8.0, "ex2_emu_freq": 0, "prefetch_k": True},
             "bf16|dqk128|dv128|c0|long|gqa0": {"block_m": 256, "block_n": 32, "waves_per_eu": 2, "rescale_threshold": 8.0, "ex2_emu_freq": 0, "prefetch_k": True},
             "fp16|dqk128|dv128|c1|medium|gqa0": {"block_m": 256, "block_n": 32, "waves_per_eu": 2, "rescale_threshold": 8.0, "ex2_emu_freq": 0, "prefetch_k": True},
             "fp16|dqk128|dv128|c1|long|gqa0": {"block_m": 256, "block_n": 32, "waves_per_eu": 2, "rescale_threshold": 8.0, "ex2_emu_freq": 0, "prefetch_k": True},
+            "fp16|dqk128|dv128|c1|medium|gqa1": {"block_m": 256, "block_n": 32, "waves_per_eu": 2, "rescale_threshold": 8.0, "ex2_emu_freq": 0, "prefetch_k": True, "pack_gqa": True},
+            "fp16|dqk128|dv128|c1|long|gqa1": {"block_m": 256, "block_n": 32, "waves_per_eu": 2, "rescale_threshold": 8.0, "ex2_emu_freq": 0, "prefetch_k": True, "pack_gqa": False},
             "fp16|dqk128|dv128|c0|medium|gqa0": {"block_m": 256, "block_n": 32, "waves_per_eu": 2, "rescale_threshold": 8.0, "ex2_emu_freq": 0, "prefetch_k": True},
             "fp16|dqk128|dv128|c0|long|gqa0": {"block_m": 256, "block_n": 32, "waves_per_eu": 2, "rescale_threshold": 8.0, "ex2_emu_freq": 0, "prefetch_k": True},
             # BF16 / FP16 D=64 DiT
             "bf16|dqk64|dv64|c0|medium|gqa0": {"block_m": 128, "block_n": 64, "waves_per_eu": 2, "rescale_threshold": 8.0, "ex2_emu_freq": 0, "prefetch_k": True},
-            "bf16|dqk64|dv64|c1|medium|gqa0": {"block_m": 256, "block_n": 64, "waves_per_eu": 2, "rescale_threshold": 8.0, "ex2_emu_freq": 0, "prefetch_k": True},
+            "bf16|dqk64|dv64|c1|medium|gqa0": {"block_m": 128, "block_n": 64, "waves_per_eu": 2, "rescale_threshold": 8.0, "ex2_emu_freq": 0, "prefetch_k": True},
             "fp16|dqk64|dv64|c0|medium|gqa0": {"block_m": 128, "block_n": 64, "waves_per_eu": 2, "rescale_threshold": 8.0, "ex2_emu_freq": 0, "prefetch_k": True},
-            "fp16|dqk64|dv64|c1|medium|gqa0": {"block_m": 256, "block_n": 64, "waves_per_eu": 2, "rescale_threshold": 8.0, "ex2_emu_freq": 0, "prefetch_k": True},
+            "fp16|dqk64|dv64|c1|medium|gqa0": {"block_m": 128, "block_n": 64, "waves_per_eu": 2, "rescale_threshold": 8.0, "ex2_emu_freq": 0, "prefetch_k": True},
             # FP8 E4M3FN (verified 0 spills on R9700)
             "fp8|dqk64|dv64|c0|medium|gqa0": {"block_m": 128, "block_n": 128, "waves_per_eu": 2, "prefetch_k": True},
             "fp8|dqk64|dv64|c0|long|gqa0": {"block_m": 128, "block_n": 128, "waves_per_eu": 2, "prefetch_k": True},
             "fp8|dqk64|dv64|c1|medium|gqa0": {"block_m": 128, "block_n": 64, "waves_per_eu": 2, "prefetch_k": True},
             "fp8|dqk128|dv128|c1|medium|gqa0": {"block_m": 256, "block_n": 64, "waves_per_eu": 2, "prefetch_k": True},
             "fp8|dqk128|dv128|c1|long|gqa0": {"block_m": 256, "block_n": 64, "waves_per_eu": 2, "prefetch_k": True},
-            "fp8|dqk128|dv128|c1|long|gqa1": {"block_m": 256, "block_n": 64, "waves_per_eu": 2, "prefetch_k": True},
+            "fp8|dqk128|dv128|c1|medium|gqa1": {"block_m": 256, "block_n": 64, "waves_per_eu": 2, "prefetch_k": True, "pack_gqa": True},
+            "fp8|dqk128|dv128|c1|long|gqa1": {"block_m": 256, "block_n": 64, "waves_per_eu": 2, "prefetch_k": True, "pack_gqa": True},
             "fp8|dqk128|dv128|c0|medium|gqa0": {"block_m": 256, "block_n": 64, "waves_per_eu": 2, "prefetch_k": True},
             "fp8|dqk128|dv128|c0|long|gqa0": {"block_m": 256, "block_n": 64, "waves_per_eu": 2, "prefetch_k": True},
         },
@@ -329,7 +332,7 @@ def _heuristic_fwd_tiles(
             # Higher arithmetic intensity per KV byte on Navi 44's narrower bus.
             return (128, 64, 2, suggested_pack) if seqlen_q < 2048 else (256, 64, 2, suggested_pack)
         if causal:
-            return (256, 64, 2, suggested_pack) if seqlen_q >= 1024 else (128, 32, 2, suggested_pack)
+            return (128, 64, 2, suggested_pack) if seqlen_q >= 1024 else (128, 32, 2, suggested_pack)
         return 128, 64, 2, suggested_pack
 
     # BF16 / FP16 D <= 128

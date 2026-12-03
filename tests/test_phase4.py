@@ -96,7 +96,8 @@ def test_phase4_sku_config_heuristics_and_override(tmp_path: Path, monkeypatch: 
     )
     assert s32 == 4 and s56 == 7 and s64 == 8
 
-    # gfx1200 prefers pack_gqa=True at medium GQA seqlen (768) where gfx1201 uses pack_gqa=False.
+    # gfx1200 uses BM=128 (32 CUs) where gfx1201 uses BM=256 (64 CUs), and gfx1200
+    # prefers pack_gqa=True on non-causal medium seqlen (768) where gfx1201 uses False.
     c1200 = select_fwd_config(
         arch="gfx1200", cu_count=32, dtype="bf16", head_dim_qk=128,
         causal=True, seqlen_q=768, seqlen_kv=768, has_gqa=True,
@@ -105,9 +106,17 @@ def test_phase4_sku_config_heuristics_and_override(tmp_path: Path, monkeypatch: 
         arch="gfx1201", cu_count=64, dtype="bf16", head_dim_qk=128,
         causal=True, seqlen_q=768, seqlen_kv=768, has_gqa=True,
     )
-    assert c1200.pack_gqa is True
-    assert c1201.pack_gqa is False
     assert c1200.block_m == 128 and c1201.block_m == 256
+    assert c1200.pack_gqa is True and c1201.pack_gqa is True
+    c1200_nc = select_fwd_config(
+        arch="gfx1200", cu_count=32, dtype="bf16", head_dim_qk=128,
+        causal=False, seqlen_q=768, seqlen_kv=768, has_gqa=True,
+    )
+    c1201_nc = select_fwd_config(
+        arch="gfx1201", cu_count=64, dtype="bf16", head_dim_qk=128,
+        causal=False, seqlen_q=768, seqlen_kv=768, has_gqa=True,
+    )
+    assert c1200_nc.pack_gqa is True and c1201_nc.pack_gqa is False
 
     # Explicit user overrides always take precedence.
     ov = FwdConfig(block_m=128, block_n=32, waves_per_eu=1, rescale_threshold=4.0, pack_gqa=False)
@@ -195,6 +204,13 @@ flash_attn_func(q8, k8, v8, scales=sc, causal=True)
 op = torch.zeros(2, 1, 64, 8, 128, device="cuda", dtype=torch.float32)
 lp = torch.zeros(2, 1, 8, 64, device="cuda", dtype=torch.float32)
 flash_attn_combine(op, lp)
+
+# Also verify fused single-launch Split-KV decode kernels (BF16 + FP8) have 0 spills on gfx1200.
+qd = torch.zeros(1, 1, 8, 128, device="cuda", dtype=torch.bfloat16)
+kd = torch.zeros(1, 2048, 2, 128, device="cuda", dtype=torch.bfloat16)
+vd = torch.zeros(1, 2048, 2, 128, device="cuda", dtype=torch.bfloat16)
+flash_attn_func(qd, kd, vd, causal=True, num_splits=0, return_lse=True)
+flash_attn_func(qd.to(torch.float8_e4m3fn), kd.to(torch.float8_e4m3fn), vd.to(torch.float8_e4m3fn), scales=sc, causal=True, num_splits=0, return_lse=True)
 
 dout = torch.zeros_like(o)
 flash_attn_bwd(q, k, v, o, dout, lse, causal=True, deterministic=True)
@@ -846,6 +862,256 @@ def test_phase4_auto_split_partial_override():
     out, _ = flash_attn_func(q, k, v, causal=True, num_splits=0, config=FwdConfig(block_m=128))
     out_ref, _ = flash_attn_func(q, k, v, causal=True, num_splits=1, config=FwdConfig(block_m=128))
     assert torch.equal(out, out_ref)
+
+
+@pytest.mark.phase4
+@pytest.mark.fa4
+def test_phase4_bwd_varlen_trailing_empty_q_no_oob_lse():
+    """Regression: D=64 PREFETCH_LSE_D must not read past LSE/D_BUF on trailing seq_len_q==0."""
+    device = _require_rdna4()
+    torch.manual_seed(123)
+    # Batch 0: sq=32, sk=32; Batch 1 (trailing): sq=0, sk=32 (so q_seq_start == total_q == 32).
+    cu_q = torch.tensor([0, 32, 32], dtype=torch.int32, device=device)
+    cu_k = torch.tensor([0, 32, 64], dtype=torch.int32, device=device)
+    q = torch.randn(32, 8, 64, device=device, dtype=torch.bfloat16)
+    k = torch.randn(64, 8, 64, device=device, dtype=torch.bfloat16)
+    v = torch.randn(64, 8, 64, device=device, dtype=torch.bfloat16)
+    dout = torch.randn_like(q)
+
+    out, lse = flash_attn_varlen_func(
+        q,
+        k,
+        v,
+        cu_seqlens_q=cu_q,
+        cu_seqlens_k=cu_k,
+        max_seqlen_q=32,
+        max_seqlen_k=32,
+        causal=True,
+        return_lse=True,
+    )
+    # Place NaN/Inf canary immediately after lse storage to catch any +1 OOB load.
+    lse_backing = torch.full((lse.numel() + 64,), float("nan"), dtype=torch.float32, device=device)
+    lse_backing[: lse.numel()].copy_(lse.reshape(-1))
+    lse_canary = lse_backing[: lse.numel()].view_as(lse)
+
+    dq, dk, dv = flash_attn_bwd(
+        q,
+        k,
+        v,
+        out,
+        dout,
+        lse_canary,
+        cu_seqlens_q=cu_q,
+        cu_seqlens_k=cu_k,
+        max_seqlen_q=32,
+        max_seqlen_k=32,
+        causal=True,
+    )
+    assert torch.isfinite(dq).all()
+    assert torch.isfinite(dk).all()
+    assert torch.isfinite(dv).all()
+    # Batch 1 has 0 queries so its dK/dV slice must be exact 0.
+    assert torch.all(dk[32:] == 0)
+    assert torch.all(dv[32:] == 0)
+
+
+@pytest.mark.phase4
+@pytest.mark.fa4
+def test_phase4_autograd_partial_grad_skips_unused_inputs(monkeypatch):
+    """Regression: ops.py backward respects ctx.needs_input_grad and skips unused gradient roles."""
+    device = _require_rdna4()
+    torch.manual_seed(124)
+    from fa4_amd.kernels import bwd_fa4_gfx1201
+
+    seen_flags: list[tuple[bool, bool, bool]] = []
+    orig_bwd = bwd_fa4_gfx1201.run_fa4_bwd_gfx1201
+
+    def _spy(*args, **kwargs):
+        seen_flags.append(
+            (
+                bool(kwargs.get("compute_dq", True)),
+                bool(kwargs.get("compute_dk", True)),
+                bool(kwargs.get("compute_dv", True)),
+            )
+        )
+        return orig_bwd(*args, **kwargs)
+
+    monkeypatch.setattr(bwd_fa4_gfx1201, "run_fa4_bwd_gfx1201", _spy)
+
+    # Dense: only q requires grad (frozen K/V, e.g. cross-attention / KV-cache training).
+    q = torch.randn(1, 64, 4, 64, device=device, dtype=torch.bfloat16, requires_grad=True)
+    k = torch.randn(1, 64, 2, 64, device=device, dtype=torch.bfloat16, requires_grad=False)
+    v = torch.randn(1, 64, 2, 64, device=device, dtype=torch.bfloat16, requires_grad=False)
+    out, _ = flash_attn_func(q, k, v, causal=True)
+    (dq,) = torch.autograd.grad(out, (q,), torch.randn_like(out))
+    assert dq.shape == q.shape and torch.isfinite(dq).all()
+    assert seen_flags[-1] == (True, False, False), f"Expected (True, False, False), got {seen_flags[-1]}"
+
+    # Varlen: only (k, v) require grad while q is frozen.
+    qv = torch.randn(64, 4, 64, device=device, dtype=torch.bfloat16, requires_grad=False)
+    kv = torch.randn(64, 2, 64, device=device, dtype=torch.bfloat16, requires_grad=True)
+    vv = torch.randn(64, 2, 64, device=device, dtype=torch.bfloat16, requires_grad=True)
+    cu = torch.tensor([0, 32, 64], dtype=torch.int32, device=device)
+    outv, _ = flash_attn_varlen_func(
+        qv, kv, vv, cu_seqlens_q=cu, cu_seqlens_k=cu, max_seqlen_q=32, max_seqlen_k=32, causal=True
+    )
+    dkv, dvv = torch.autograd.grad(outv, (kv, vv), torch.randn_like(outv))
+    assert dkv.shape == kv.shape and dvv.shape == vv.shape
+    assert seen_flags[-1] == (False, True, True), f"Expected (False, True, True), got {seen_flags[-1]}"
+
+
+@pytest.mark.phase4
+@pytest.mark.fa4
+def test_phase4_num_splits_auto_refreshes_pack_gqa(monkeypatch):
+    """Regression: num_splits=0 resolving to 1 must refresh use_pack_gqa from non-split config."""
+    device = _require_rdna4()
+    torch.manual_seed(125)
+    from fa4_amd import config as cfg_mod
+    from fa4_amd.kernels import fwd_fa4_gfx1201
+
+    orig_select = cfg_mod.select_fwd_config
+    captured_pack_gqa: list[bool] = []
+    orig_get = fwd_fa4_gfx1201.get_cached_fa4_fwd_gfx1201
+
+    def _fake_select(*args, **kwargs):
+        res = orig_select(*args, **kwargs)
+        # Return pack_gqa=True on split_kv=True probe, pack_gqa=False on split_kv=False re-select.
+        return FwdConfig(
+            block_m=res.block_m,
+            block_n=res.block_n,
+            waves_per_eu=res.waves_per_eu,
+            rescale_threshold=res.rescale_threshold,
+            ex2_emu_freq=res.ex2_emu_freq,
+            prefetch_k=res.prefetch_k,
+            q_in_lds=res.q_in_lds,
+            pack_gqa=bool(kwargs.get("split_kv", False)),
+            lds_vec_width=res.lds_vec_width,
+        )
+
+    def _spy_get(*args, **kwargs):
+        captured_pack_gqa.append(bool(kwargs.get("pack_gqa", False)))
+        return orig_get(*args, **kwargs)
+
+    monkeypatch.setattr(cfg_mod, "select_fwd_config", _fake_select)
+    monkeypatch.setattr(fwd_fa4_gfx1201, "get_cached_fa4_fwd_gfx1201", _spy_get)
+
+    # Large prefill where choose_auto_num_splits returns 1.
+    q = torch.randn(4, 256, 16, 128, device=device, dtype=torch.bfloat16)
+    k = torch.randn(4, 256, 4, 128, device=device, dtype=torch.bfloat16)
+    v = torch.randn(4, 256, 4, 128, device=device, dtype=torch.bfloat16)
+    out, _ = flash_attn_func(q, k, v, causal=True, num_splits=0)
+    assert torch.isfinite(out).all()
+    assert captured_pack_gqa and captured_pack_gqa[-1] is False
+
+
+@pytest.mark.phase4
+@pytest.mark.fa4
+def test_phase4_fused_splitkv_combine_stress_edge_cases_and_hip_graph():
+    """Verify fused single-launch atomic-ticket Split-KV combine (BF16, FP16, FP8):
+    - Multi-iteration counter self-reset & L2 coherency across 50 consecutive calls
+    - All-masked empty rows/splits (fast-math immune bitwise -inf filtering)
+    - learnable_sink, varlen with empty sequence, and num_splits > 32 fallback
+    - HIP Graph capture & multi-input replay bit-exact parity for BF16 & FP8 decode
+    """
+    device = _require_rdna4()
+    torch.manual_seed(2026)
+
+    def _ref_attn(q, k, v, *, causal=True, sink=None):
+        b, sq, hq, d = q.shape
+        _, sk, hkv, _ = k.shape
+        g = hq // hkv
+        qf = q.float().transpose(1, 2)
+        kf = k.float().transpose(1, 2).repeat_interleave(g, dim=1)
+        vf = v.float().transpose(1, 2).repeat_interleave(g, dim=1)
+        scores = torch.matmul(qf, kf.transpose(-2, -1)) / (d ** 0.5)
+        if causal:
+            qi = torch.arange(sq, device=device)[:, None]
+            ki = torch.arange(sk, device=device)[None, :]
+            scores = scores.masked_fill(ki > qi + (sk - sq), float("-inf"))
+        if sink is not None:
+            sink_col = sink.float().view(1, hq, 1, 1).expand(b, hq, sq, 1)
+            lse = torch.logsumexp(torch.cat([scores, sink_col], dim=-1), dim=-1)
+            probs = torch.exp(scores - lse.unsqueeze(-1))
+        else:
+            lse = torch.logsumexp(scores, dim=-1)
+            probs = torch.nan_to_num(torch.softmax(scores, dim=-1), nan=0.0)
+        out = torch.matmul(probs, vf).transpose(1, 2)
+        return out, lse
+
+    # 1) 50-iter BF16 varying-input stress test (counter self-reset & L2 coherency)
+    q = torch.randn(1, 1, 32, 128, device=device, dtype=torch.bfloat16)
+    k = torch.randn(1, 2048, 8, 128, device=device, dtype=torch.bfloat16)
+    v = torch.randn(1, 2048, 8, 128, device=device, dtype=torch.bfloat16)
+    sink = torch.randn(32, device=device, dtype=torch.float32) * 0.5
+    for it in range(50):
+        q.normal_()
+        o, lse = flash_attn_func(q, k, v, causal=True, learnable_sink=sink, num_splits=8, return_lse=True)
+        if it in (0, 24, 49):
+            o_ref, lse_ref = _ref_attn(q, k, v, causal=True, sink=sink)
+            assert (o.float() - o_ref).abs().max().item() < 2e-2
+            assert (lse - lse_ref).abs().max().item() < 2e-2
+
+    # 2) All-masked empty rows & empty splits + >32 split fallback
+    qe = torch.randn(1, 4, 8, 128, device=device, dtype=torch.bfloat16)
+    ke = torch.randn(1, 2, 2, 128, device=device, dtype=torch.bfloat16)
+    ve = torch.randn(1, 2, 2, 128, device=device, dtype=torch.bfloat16)
+    oe, lsee = flash_attn_func(qe, ke, ve, causal=True, num_splits=4, return_lse=True)
+    assert (oe[:, :2] == 0).all() and torch.isneginf(lsee[:, :, :2]).all()
+    assert torch.isfinite(oe[:, 2:]).all() and torch.isfinite(lsee[:, :, 2:]).all()
+
+    o36, lse36 = flash_attn_func(q, k, v, causal=True, num_splits=36, return_lse=True)
+    o_ref_nosink, lse_ref_nosink = _ref_attn(q, k, v, causal=True)
+    assert (o36.float() - o_ref_nosink).abs().max().item() < 2e-2
+    assert (lse36 - lse_ref_nosink).abs().max().item() < 2e-2
+
+    # 3) Varlen Split-KV with a zero-length sequence (tests ragged early-exit + atomic counter)
+    cu_q = torch.tensor([0, 1, 1, 2], dtype=torch.int32, device=device)
+    cu_k = torch.tensor([0, 512, 512, 1536], dtype=torch.int32, device=device)
+    qv = torch.randn(2, 16, 128, device=device, dtype=torch.bfloat16)
+    kv = torch.randn(1536, 4, 128, device=device, dtype=torch.bfloat16)
+    vv = torch.randn(1536, 4, 128, device=device, dtype=torch.bfloat16)
+    ov_s1, lsev_s1 = flash_attn_varlen_func(
+        qv, kv, vv, cu_seqlens_q=cu_q, cu_seqlens_k=cu_k,
+        max_seqlen_q=1, max_seqlen_k=1024, causal=True, num_splits=1, return_lse=True,
+    )
+    ov_sp, lsev_sp = flash_attn_varlen_func(
+        qv, kv, vv, cu_seqlens_q=cu_q, cu_seqlens_k=cu_k,
+        max_seqlen_q=1, max_seqlen_k=1024, causal=True, num_splits=8, return_lse=True,
+    )
+    assert (ov_sp.float() - ov_s1.float()).abs().max().item() < 1e-2
+    assert (lsev_sp - lsev_s1).abs().max().item() < 1e-2
+
+    # 4) HIP Graph capture & multi-input replay for both BF16 & FP8 decode
+    q8 = q.float().clamp(-3, 3).to(torch.float8_e4m3fn)
+    k8 = k.float().clamp(-3, 3).to(torch.float8_e4m3fn)
+    v8 = v.float().clamp(-3, 3).to(torch.float8_e4m3fn)
+    sc = TensorwiseScales(
+        torch.ones(1, 8, device=device), torch.ones(1, 8, device=device), torch.ones(1, 8, device=device)
+    )
+    s = torch.cuda.Stream()
+    s.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s):
+        for _ in range(2):
+            _ = flash_attn_func(q, k, v, causal=True, num_splits=0)[0]
+            _ = flash_attn_func(q8, k8, v8, scales=sc, causal=True, num_splits=0)[0]
+    torch.cuda.current_stream().wait_stream(s)
+
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        ob_g = flash_attn_func(q, k, v, causal=True, num_splits=0)[0]
+        o8_g = flash_attn_func(q8, k8, v8, scales=sc, causal=True, num_splits=0)[0]
+
+    for _ in range(3):
+        q.normal_()
+        k.normal_()
+        v.normal_()
+        q8.copy_(q.float().clamp(-3, 3).to(torch.float8_e4m3fn))
+        k8.copy_(k.float().clamp(-3, 3).to(torch.float8_e4m3fn))
+        v8.copy_(v.float().clamp(-3, 3).to(torch.float8_e4m3fn))
+        g.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(ob_g, flash_attn_func(q, k, v, causal=True, num_splits=0)[0])
+        assert torch.equal(o8_g, flash_attn_func(q8, k8, v8, scales=sc, causal=True, num_splits=0)[0])
 
 
 # ==============================================================================

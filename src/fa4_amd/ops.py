@@ -341,14 +341,14 @@ def _setup_fwd_context(ctx, inputs, output):
     ctx.softcap = softcap
     ctx.deterministic = deterministic
     ctx.return_lse = return_lse
-    ctx.needs_dq = bool(q.requires_grad)
-    ctx.needs_dk = bool(k.requires_grad)
-    ctx.needs_dv = bool(v.requires_grad)
-    ctx.needs_dsink = learnable_sink is not None and bool(learnable_sink.requires_grad)
 
 
 def _backward_fwd(ctx, dout, dlse):
     q, k, v, out, lse, learnable_sink = ctx.saved_tensors
+    needs_dq = bool(ctx.needs_input_grad[0])
+    needs_dk = bool(ctx.needs_input_grad[1])
+    needs_dv = bool(ctx.needs_input_grad[2])
+    needs_dsink = (learnable_sink is not None) and bool(ctx.needs_input_grad[7])
     if not ctx.return_lse:
         dlse = None
     if dout is None:
@@ -365,24 +365,24 @@ def _backward_fwd(ctx, dout, dlse):
         causal=ctx.causal,
         window_left=ctx.window_left,
         window_right=ctx.window_right,
-        learnable_sink=learnable_sink if ctx.needs_dsink else None,
+        learnable_sink=learnable_sink if needs_dsink else None,
         softcap=ctx.softcap,
         deterministic=ctx.deterministic,
-        compute_dq=ctx.needs_dq,
-        compute_dk=ctx.needs_dk,
-        compute_dv=ctx.needs_dv,
+        compute_dq=needs_dq,
+        compute_dk=needs_dk,
+        compute_dv=needs_dv,
     )
     # 24 inputs to flash_attn_fwd_op:
     # 0:q, 1:k, 2:v, 3..6, 7:learnable_sink, 8..23
     return (
-        dq if ctx.needs_dq else None,
-        dk if ctx.needs_dk else None,
-        dv if ctx.needs_dv else None,
+        dq if needs_dq else None,
+        dk if needs_dk else None,
+        dv if needs_dv else None,
         None,  # softmax_scale
         None,  # causal
         None,  # window_left
         None,  # window_right
-        dsink if ctx.needs_dsink else None,
+        dsink if needs_dsink else None,
         None,  # softcap
         None,  # num_splits
         None,  # pack_gqa
@@ -732,10 +732,6 @@ def _setup_varlen_fwd_context(ctx, inputs, output):
     ctx.softcap = softcap
     ctx.deterministic = deterministic
     ctx.return_lse = return_lse
-    ctx.needs_dq = bool(q.requires_grad)
-    ctx.needs_dk = bool(k.requires_grad)
-    ctx.needs_dv = bool(v.requires_grad)
-    ctx.needs_dsink = learnable_sink is not None and bool(learnable_sink.requires_grad)
 
 
 def _backward_varlen_fwd(ctx, dout, dlse):
@@ -751,6 +747,10 @@ def _backward_varlen_fwd(ctx, dout, dlse):
         seqused_q,
         seqused_k,
     ) = ctx.saved_tensors
+    needs_dq = bool(ctx.needs_input_grad[0])
+    needs_dk = bool(ctx.needs_input_grad[1])
+    needs_dv = bool(ctx.needs_input_grad[2])
+    needs_dsink = (learnable_sink is not None) and bool(ctx.needs_input_grad[13])
     if not ctx.return_lse:
         dlse = None
     if dout is None:
@@ -773,21 +773,21 @@ def _backward_varlen_fwd(ctx, dout, dlse):
         causal=ctx.causal,
         window_left=ctx.window_left,
         window_right=ctx.window_right,
-        learnable_sink=learnable_sink if ctx.needs_dsink else None,
+        learnable_sink=learnable_sink if needs_dsink else None,
         softcap=ctx.softcap,
         deterministic=ctx.deterministic,
-        compute_dq=ctx.needs_dq,
-        compute_dk=ctx.needs_dk,
-        compute_dv=ctx.needs_dv,
+        compute_dq=needs_dq,
+        compute_dk=needs_dk,
+        compute_dv=needs_dv,
     )
     # 30 inputs to flash_attn_varlen_fwd_op:
     # 0:q, 1:k, 2:v, 3..12, 13:learnable_sink, 14..29
     return (
-        dq if ctx.needs_dq else None,
-        dk if ctx.needs_dk else None,
-        dv if ctx.needs_dv else None,
+        dq if needs_dq else None,
+        dk if needs_dk else None,
+        dv if needs_dv else None,
         *((None,) * 10),
-        dsink if ctx.needs_dsink else None,
+        dsink if needs_dsink else None,
         *((None,) * 16),
     )
 
