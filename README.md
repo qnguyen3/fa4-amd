@@ -150,6 +150,32 @@ Measured on **AMD Radeon AI PRO R9700** (`gfx1201`, 64 CUs / 32 WGPs, 32 GB GDDR
 | `mha-2k-d128-nc` | `2, 2048, 32/32, 128` | No | 6.102 ms · 56.3 TF | 4.325 ms · **79.5 TF** | 51.6% | **1.41×** |
 | `gqa4-2k-d64-c` | `2, 2048, 32/8, 64` | Yes | 1.686 ms · 51.0 TF | 1.148 ms · **74.8 TF** | 48.6% | **1.47×** |
 
+### 5. End-to-End FP8 LLM Prefill & Decode (Stock vs PyTorch SDPA vs FlashAttention-2 vs `fa4-amd`)
+
+![End-to-end LLM speedup vs. stock attention on R9700](bench/llm_e2e/fa4_llm_speedup.png)
+
+Llama-3.2-1B architecture (16 layers, `Hq/Hkv = 32/8`, `D = 64`, random weights), every linear layer FP8 E4M3 W8A8 via `torch._scaled_mm` (identical across backends), batch 1. Only the attention backend changes:
+
+- **Stock**: HF-style eager attention (`repeat_kv` + matmul + mask + FP32 softmax + matmul), BF16; query-chunked in prefill so the `S × S` score matrix fits in 32 GB (unchunked eager runs out of memory at `≥ 32K`).
+- **PyTorch SDPA**: `F.scaled_dot_product_attention(enable_gqa=True)`, BF16.
+- **FlashAttention-2**: Dao-AILab `flash_attn` ROCm Triton backend (`flash_attn_func` / `flash_attn_with_kvcache`), BF16.
+- **`fa4-amd`**: native FP8 E4M3 attention + FP8 KV cache, single-launch fused Split-KV decode (`num_splits=0`).
+
+Prefill = full-context forward; decode = one token at the given context (HIP Graph replay, median of 30 iterations). Tokens/s, with speedup vs stock in parentheses:
+
+| Context | Phase | Stock | PyTorch SDPA | FlashAttention-2 | **`fa4-amd`** |
+| :--- | :--- | :---: | :---: | :---: | :---: |
+| 8K | Prefill | 3,440 (1.00×) | 28,805 (8.37×) | 26,440 (7.69×) | **30,143 (8.76×)** |
+| 32K | Prefill | 908 (1.00×) | 17,654 (19.44×) | 14,621 (16.10×) | **21,769 (23.97×)** |
+| 64K | Prefill | 439 (1.00×) | 11,400 (25.98×) | 8,916 (20.32×) | **15,550 (35.44×)** |
+| 128K | Prefill | 186 (1.00×) | 6,633 (35.63×) | 4,994 (26.83×) | **9,545 (51.27×)** |
+| 8K | Decode | 62.8 (1.00×) | 91.7 (1.46×) | 114.4 (1.82×) | **109.0 (1.74×)** |
+| 32K | Decode | 26.7 (1.00×) | 44.9 (1.68×) | 89.9 (3.36×) | **100.9 (3.77×)** |
+| 64K | Decode | 10.4 (1.00×) | 26.7 (2.56×) | 65.8 (6.31×) | **92.5 (8.87×)** |
+| 128K | Decode | 5.4 (1.00×) | 14.7 (2.75×) | 43.0 (8.04×) | **78.6 (14.69×)** |
+
+Notes: Stock, SDPA, and FlashAttention-2 have no FP8 attention path on RDNA 4, so the comparison is each backend's best available path in an FP8 model (part of the `fa4-amd` gain is FP8 vs BF16 attention). At 8K decode the shared non-attention per-token cost (~9 ms of unfused small kernels) dominates, and `fa4-amd`'s extra Q-quantization kernels leave it ~5% behind FlashAttention-2. Last-token logits agree across backends (cosine ≈ 0.993 vs SDPA, identical top-1 on a 2K-token check).
+
 ---
 
 ## Persistent Disk Cache, Autotuning & Environment Variables
