@@ -24,7 +24,9 @@ from .kernels._common import (
     RDNA4_LDS_CAPACITY_BYTES,
     get_device_arch,
     get_device_num_cus,
+    is_rdna35_arch,
     is_rdna4_arch,
+    is_supported_fa4_arch,
     normalize_arch,
 )
 from .types import BwdConfig, FwdConfig
@@ -53,10 +55,16 @@ class DeviceProfile:
 
 
 def default_profile_for_arch(arch: str, cu_count: Optional[int] = None) -> DeviceProfile:
-    """Return a canonical :class:`DeviceProfile` for an RDNA 4 arch string."""
+    """Return a canonical :class:`DeviceProfile` for a supported RDNA 3.5 / RDNA 4 arch string."""
     norm = normalize_arch(arch)
-    if not is_rdna4_arch(norm):
-        raise ValueError(f"Unsupported non-RDNA 4 arch {arch!r}; expected gfx1200 or gfx1201")
+    if not is_supported_fa4_arch(norm):
+        raise ValueError(f"Unsupported arch {arch!r}; expected RDNA 3/3.5/4 (e.g. gfx1151, gfx1200, gfx1201)")
+    if norm == "gfx1151":
+        cus = 40 if cu_count is None else int(cu_count)
+        return DeviceProfile(arch="gfx1151", cu_count=cus, lds_bytes=RDNA4_LDS_CAPACITY_BYTES, l3_mb=32)
+    if is_rdna35_arch(norm):
+        cus = 16 if cu_count is None else int(cu_count)
+        return DeviceProfile(arch=norm, cu_count=cus, lds_bytes=RDNA4_LDS_CAPACITY_BYTES, l3_mb=16)
     if norm == "gfx1200":
         cus = 32 if cu_count is None else int(cu_count)
         return DeviceProfile(arch="gfx1200", cu_count=cus, lds_bytes=RDNA4_LDS_CAPACITY_BYTES, l3_mb=32)
@@ -67,8 +75,16 @@ def default_profile_for_arch(arch: str, cu_count: Optional[int] = None) -> Devic
 def get_device_profile(device_index: int) -> DeviceProfile:
     """Inspect ``device_index`` (or ``COMPILE_ONLY`` override) and return its :class:`DeviceProfile`."""
     arch = get_device_arch(device_index)
-    if not is_rdna4_arch(arch):
-        raise ValueError(f"fa4_amd requires RDNA 4 (gfx1200/gfx1201), got {arch!r}")
+    if not is_supported_fa4_arch(arch):
+        raise ValueError(f"fa4_amd requires RDNA 3/3.5/4 (e.g. gfx1151/gfx1200/gfx1201), got {arch!r}")
+    if is_rdna35_arch(arch):
+        l3 = 32 if arch == "gfx1151" else 16
+        return DeviceProfile(
+            arch=arch,
+            cu_count=get_device_num_cus(device_index),
+            lds_bytes=RDNA4_LDS_CAPACITY_BYTES,
+            l3_mb=l3,
+        )
     if arch == "gfx1200":
         # If cross-compiling on a gfx1201 host (COMPILE_ONLY=1), use canonical 32 CUs for gfx1200.
         try:
@@ -296,12 +312,14 @@ def _heuristic_fwd_tiles(
         return bm, bn, wpe, None
 
     # Default pack_gqa policy:
-    #   - gfx1200 (32 CUs, narrower bus): prefer pack_gqa up to seqlen_q <= 1024 to boost AI/byte.
+    #   - gfx1200 / gfx1151 (32–40 CUs, narrower/UMA bus): prefer pack_gqa up to seqlen_q <= 1024 to boost AI/byte.
     #   - gfx1201 (56/64 CUs): pack_gqa for short/decode seqlen_q < 512.
-    pack_threshold = 1024 if arch == "gfx1200" else 512
+    pack_threshold = 1024 if (arch == "gfx1200" or is_rdna35_arch(arch)) else 512
     suggested_pack = bool(has_gqa and seqlen_q < pack_threshold) if not has_block_sparse else False
 
     if d_qk_pad + d_v_pad > 320:
+        # On RDNA 3.5 (gfx1151), v16 WMMA inputs double fragment register width vs RDNA 4 v8,
+        # so Q_IN_LDS=True keeps VGPRs clean at BM=64, BN=32, waves_per_eu=1 (0 spills!).
         return 64, 32, 1, suggested_pack
 
     if d_qk_pad > 128 or d_v_pad > 128:
@@ -338,6 +356,10 @@ def _heuristic_fwd_tiles(
     # BF16 / FP16 D <= 128
     if split_kv and seqlen_q <= 16:
         return 64, 32, 2, suggested_pack
+    if is_rdna35_arch(arch):
+        # On Strix Halo (40 CUs, v16 WMMA ABI), BM=128 (8 waves) gives 2x more Q tiles across 40 CUs
+        # and keeps VGPR pressure well below the 256-VGPR zero-spill ceiling.
+        return 128, 32, 2, suggested_pack
     if arch == "gfx1200":
         # 32 CUs: prefer BM=128 until long sequences so WGs saturate all 32 CUs cleanly.
         if seqlen_q >= 2048 and not split_kv:
@@ -370,9 +392,17 @@ def select_fwd_config(
     Explicit non-``None`` fields in ``override`` always take precedence.
     """
     norm_arch = normalize_arch(arch)
-    if not is_rdna4_arch(norm_arch):
-        raise ValueError(f"select_fwd_config requires RDNA 4 arch (gfx1200/gfx1201), got {arch!r}")
-    eff_cu = (32 if norm_arch == "gfx1200" else 64) if cu_count is None else int(cu_count)
+    if not is_supported_fa4_arch(norm_arch):
+        raise ValueError(f"select_fwd_config requires RDNA 3/3.5/4 arch, got {arch!r}")
+    if norm_arch == "gfx1151":
+        default_cu = 40
+    elif is_rdna35_arch(norm_arch):
+        default_cu = 16
+    elif norm_arch == "gfx1200":
+        default_cu = 32
+    else:
+        default_cu = 64
+    eff_cu = default_cu if cu_count is None else int(cu_count)
     dtype_key = normalize_dtype_key(dtype)
     d_qk_pad = _pad_hdim(head_dim_qk)
     d_v_pad = _pad_hdim(head_dim_qk if head_dim_v is None else head_dim_v)
@@ -395,7 +425,9 @@ def select_fwd_config(
     rescale_threshold = 0.0 if dtype_key == "fp8" else 8.0
     ex2_emu_freq = 0
     prefetch_k = True
-    q_in_lds = d_qk_pad + d_v_pad > 320
+    # On RDNA 3.5 (v16 WMMA operands), use Q_IN_LDS when D_qk > 128 (e.g. D=256 on Qwen4-35B-A3B)
+    # so Q does not occupy 16 * 8 = 128 VGPRs across the KV loop!
+    q_in_lds = (d_qk_pad > 128) if is_rdna35_arch(norm_arch) else (d_qk_pad + d_v_pad > 320)
     lds_vec_width = 8 if dtype_key != "fp8" else 16
     pack_gqa = suggested_pack
 
@@ -481,8 +513,8 @@ def select_bwd_config(
     """Select a resolved :class:`BwdConfig` for an RDNA 4 GPU and workload shape."""
     del cu_count, seqlen_kv
     norm_arch = normalize_arch(arch)
-    if not is_rdna4_arch(norm_arch):
-        raise ValueError(f"select_bwd_config requires RDNA 4 arch (gfx1200/gfx1201), got {arch!r}")
+    if not is_supported_fa4_arch(norm_arch):
+        raise ValueError(f"select_bwd_config requires RDNA 3/3.5/4 arch, got {arch!r}")
     dtype_key = normalize_dtype_key(dtype)
     d_qk_pad = _pad_hdim(head_dim_qk)
     d_v_pad = _pad_hdim(head_dim_qk if head_dim_v is None else head_dim_v)

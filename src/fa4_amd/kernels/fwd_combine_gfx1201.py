@@ -35,7 +35,7 @@ from ._common import (
     LN2,
     LOG2E,
     as_global_ptr,
-    check_rdna4_arch,
+    check_fa4_arch,
     current_raw_stream,
     ensure_flydsl_unit_stride,
     get_dummy_f32,
@@ -465,7 +465,7 @@ def run_fa4_combine_gfx1201(
         raise ValueError(f"Invalid lse_layout {lse_layout!r}")
 
     dev_idx = out_partial.device.index
-    check_rdna4_arch(dev_idx)
+    check_fa4_arch(dev_idx)
 
     if out_partial.stride(-1) != 1:
         out_partial = out_partial.contiguous()

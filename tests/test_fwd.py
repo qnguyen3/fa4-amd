@@ -26,6 +26,26 @@ def _require_gfx1201() -> torch.device:
     return torch.device("cuda", 0)
 
 
+def _require_fa4_gpu() -> torch.device:
+    from fa4_amd import is_supported_fa4_arch
+
+    if not torch.cuda.is_available():
+        pytest.skip("ROCm/CUDA GPU required")
+    arch = torch.cuda.get_device_properties(0).gcnArchName.lower().split(":")[0]
+    if not is_supported_fa4_arch(arch):
+        pytest.skip(f"Supported FA4 AMD GPU (gfx115x / gfx120x) required, got {arch!r}")
+    return torch.device("cuda", 0)
+
+
+def _get_active_fa4_fwd_cache():
+    from fa4_amd import is_rdna35_arch
+    from fa4_amd.kernels.fwd_fa4_gfx1151 import get_cached_fa4_fwd_gfx1151
+    from fa4_amd.kernels.fwd_fa4_gfx1201 import get_cached_fa4_fwd_gfx1201
+
+    arch = torch.cuda.get_device_properties(0).gcnArchName.lower().split(":")[0]
+    return get_cached_fa4_fwd_gfx1151 if is_rdna35_arch(arch) else get_cached_fa4_fwd_gfx1201
+
+
 def sdpa_math_reference(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -286,7 +306,7 @@ def test_fa4_fwd_mha_gqa_sdpa_math(
     """Validate fa4_amd.flash_attn_func on MHA/GQA/MQA against PyTorch SDPA MATH."""
     from fa4_amd import flash_attn_func
 
-    device = _require_gfx1201()
+    device = _require_fa4_gpu()
     torch.manual_seed(42)
     batch = 2
     q = torch.randn(batch, seqlen, num_heads, head_dim, device=device, dtype=dtype)
@@ -316,7 +336,7 @@ def test_fa4_fwd_cross_attention_and_pack_gqa(
     """Validate bottom-right causal cross-attention (including empty rows when Sq > Sk) and pack_gqa."""
     from fa4_amd import flash_attn_func
 
-    device = _require_gfx1201()
+    device = _require_fa4_gpu()
     torch.manual_seed(11)
     dtype = torch.bfloat16
     q = torch.randn(2, seqlen_q, 8, 128, device=device, dtype=dtype)
@@ -345,7 +365,7 @@ def test_fa4_fwd_sliding_window(
     """Validate sliding window attention (left, right) with block-level skipping."""
     from fa4_amd import flash_attn_func
 
-    device = _require_gfx1201()
+    device = _require_fa4_gpu()
     torch.manual_seed(19)
     q = torch.randn(2, seqlen_q, 8, 128, device=device, dtype=dtype)
     k = torch.randn(2, seqlen_k, 2, 128, device=device, dtype=dtype)
@@ -372,7 +392,7 @@ def test_fa4_fwd_softcap(dtype: torch.dtype, causal: bool, softcap: float) -> No
     """Validate overflow-safe logit softcap (Gemma 2/3 style)."""
     from fa4_amd import flash_attn_func
 
-    device = _require_gfx1201()
+    device = _require_fa4_gpu()
     torch.manual_seed(29)
     # Use larger scale inputs to stress tanh saturation without NaN.
     q = torch.randn(2, 257, 8, 128, device=device, dtype=dtype) * 2.5
@@ -405,7 +425,7 @@ def test_fa4_fwd_learnable_sink(
     """Validate per-head learnable_sink (including fully-masked rows when Sq > Sk)."""
     from fa4_amd import flash_attn_func
 
-    device = _require_gfx1201()
+    device = _require_fa4_gpu()
     torch.manual_seed(37)
     q = torch.randn(2, seqlen_q, 8, 128, device=device, dtype=dtype)
     k = torch.randn(2, seqlen_k, 2, 128, device=device, dtype=dtype)
@@ -432,7 +452,7 @@ def test_fa4_fwd_noncontiguous_qkv_views() -> None:
     """Validate zero-copy support for non-contiguous views sliced from packed QKV."""
     from fa4_amd import flash_attn_func
 
-    device = _require_gfx1201()
+    device = _require_fa4_gpu()
     torch.manual_seed(55)
     qkv = torch.randn(2, 300, 3, 8, 128, device=device, dtype=torch.bfloat16)
     q, k, v = qkv[:, :, 0], qkv[:, :, 1], qkv[:, :, 2]
@@ -458,7 +478,7 @@ def test_fa4_fwd_optimization_knobs(
     """Verify every FA4 optimization toggle preserves full numerical accuracy."""
     from fa4_amd import FwdConfig, flash_attn_func
 
-    device = _require_gfx1201()
+    device = _require_fa4_gpu()
     torch.manual_seed(77)
     dtype = torch.bfloat16
     q = torch.randn(2, 513, 8, 128, device=device, dtype=dtype)
@@ -486,7 +506,7 @@ def test_fa4_fwd_return_lse_false() -> None:
     """Verify return_lse=False returns (out, None) with valid output."""
     from fa4_amd import flash_attn_func
 
-    device = _require_gfx1201()
+    device = _require_fa4_gpu()
     torch.manual_seed(81)
     q = torch.randn(2, 131, 8, 128, device=device, dtype=torch.bfloat16)
     k = torch.randn(2, 131, 4, 128, device=device, dtype=torch.bfloat16)
@@ -507,7 +527,7 @@ def test_fa4_fwd_d64_large_seq_and_extended(dtype: torch.dtype, causal: bool) ->
     """Exercise D=64 (256, 64) causal tile path, KV_NEEDS_GUARD=True, and D=64 extended features."""
     from fa4_amd import FwdConfig, flash_attn_func
 
-    device = _require_gfx1201()
+    device = _require_fa4_gpu()
     torch.manual_seed(82)
     # seqlen=1025 triggers (256, 64, 2) for D=64 causal=True and tests unaligned tail.
     q = torch.randn(1, 1025, 8, 64, device=device, dtype=dtype)
@@ -579,7 +599,7 @@ def test_fa4_fwd_gqa_ratio2_and_nonpow2(
     """Validate GQA ratio 2 and non-power-of-2 ratio 3 with pack_gqa, window, and sink."""
     from fa4_amd import flash_attn_func
 
-    device = _require_gfx1201()
+    device = _require_fa4_gpu()
     torch.manual_seed(83)
     q = torch.randn(2, 137, num_heads, 128, device=device, dtype=dtype)
     k = torch.randn(2, 199, num_heads_kv, 128, device=device, dtype=dtype)
@@ -614,7 +634,7 @@ def test_fa4_fwd_poly_ex2_empty_rows_regression(dtype: torch.dtype, num_heads_kv
     """Regression: _exp2_poly must produce exact 0 on all-masked rows (no V leakage, LSE=-inf)."""
     from fa4_amd import FwdConfig, flash_attn_func
 
-    device = _require_gfx1201()
+    device = _require_fa4_gpu()
     torch.manual_seed(84)
     q = torch.randn(2, 200, 8, 128, device=device, dtype=dtype)
     k = torch.randn(2, 100, num_heads_kv, 128, device=device, dtype=dtype)
@@ -639,9 +659,9 @@ def test_fa4_fwd_poly_ex2_empty_rows_regression(dtype: torch.dtype, num_heads_kv
 def test_fa4_fwd_window_edge_cases_regression() -> None:
     """Regression: huge window_size clamping, (None, 0) causal canonicalization, 1-sided & tight windows."""
     from fa4_amd import flash_attn_func
-    from fa4_amd.kernels.fwd_fa4_gfx1201 import get_cached_fa4_fwd_gfx1201
 
-    device = _require_gfx1201()
+    device = _require_fa4_gpu()
+    fwd_cache = _get_active_fa4_fwd_cache()
     torch.manual_seed(85)
     q = torch.randn(1, 256, 4, 128, device=device, dtype=torch.bfloat16)
     k = torch.randn(1, 256, 4, 128, device=device, dtype=torch.bfloat16)
@@ -658,12 +678,12 @@ def test_fa4_fwd_window_edge_cases_regression() -> None:
     assert_lse_close(lse_huge, lse_full, dtype=torch.bfloat16)
 
     # window_size=(None, 0) canonicalizes to causal=True and reuses the same cached HSACO.
-    get_cached_fa4_fwd_gfx1201.cache_clear()
+    fwd_cache.cache_clear()
     out_c1, lse_c1 = flash_attn_func(q, k, v, causal=True, return_lse=True)
     out_c2, lse_c2 = flash_attn_func(q, k, v, causal=False, window_size=(None, 0), return_lse=True)
     assert torch.equal(out_c1, out_c2)
     assert lse_c1 is not None and lse_c2 is not None and torch.equal(lse_c1, lse_c2)
-    assert get_cached_fa4_fwd_gfx1201.cache_info().misses == 1
+    assert fwd_cache.cache_info().misses == 1
 
     # One-sided windows and tight window at seqlen=1024 (BM=256).
     q_lg = torch.randn(1, 1024, 8, 128, device=device, dtype=torch.bfloat16)
@@ -687,7 +707,7 @@ def test_fa4_fwd_adversarial_rescale_threshold() -> None:
     """Verify wave-divergent rescale_threshold (even lanes jump > 8 log2, odd lanes skip)."""
     from fa4_amd import FwdConfig, flash_attn_func
 
-    device = _require_gfx1201()
+    device = _require_fa4_gpu()
     torch.manual_seed(86)
     q = torch.randn(1, 256, 4, 128, device=device, dtype=torch.bfloat16) * 0.1
     k = torch.randn(1, 512, 4, 128, device=device, dtype=torch.bfloat16) * 0.1
@@ -711,7 +731,7 @@ def test_fa4_fwd_transposed_broadcast_and_nan_tail() -> None:
     """Verify transposed BHSD->BSHD returns contiguous BSHD, broadcasted K/V, and NaN tail OOB isolation."""
     from fa4_amd import flash_attn_func
 
-    device = _require_gfx1201()
+    device = _require_fa4_gpu()
     torch.manual_seed(87)
 
     # Transposed BHSD -> BSHD must return contiguous BSHD output.
@@ -758,9 +778,9 @@ def test_fa4_fwd_transposed_broadcast_and_nan_tail() -> None:
 def test_fa4_fwd_zero_copy_and_dynamic_cache_reuse() -> None:
     """Verify zero temporary HBM padding copies and single-compile reuse across dynamic shapes."""
     from fa4_amd import FwdConfig, flash_attn_func
-    from fa4_amd.kernels.fwd_fa4_gfx1201 import get_cached_fa4_fwd_gfx1201
 
-    device = _require_gfx1201()
+    device = _require_fa4_gpu()
+    fwd_cache = _get_active_fa4_fwd_cache()
     torch.manual_seed(88)
 
     # Zero-copy peak memory check on unaligned sequence lengths.
@@ -779,7 +799,7 @@ def test_fa4_fwd_zero_copy_and_dynamic_cache_reuse() -> None:
     assert (peak - before) - expected_out_bytes <= 4096
 
     # Dynamic shape/head/stride reuse: 1 cache miss across 3 distinct shapes.
-    get_cached_fa4_fwd_gfx1201.cache_clear()
+    fwd_cache.cache_clear()
     cfg = FwdConfig(block_m=128, block_n=32)
     for b, sq, sk, hq, hkv in [(2, 128, 128, 8, 2), (3, 77, 193, 8, 2), (1, 150, 90, 16, 4)]:
         q_i = torch.randn(b, sq, hq, 128, device=device, dtype=torch.bfloat16)
@@ -793,7 +813,7 @@ def test_fa4_fwd_zero_copy_and_dynamic_cache_reuse() -> None:
             q_i, k_i, v_i, causal=True, compute_dtype=torch.bfloat16
         )
         assert_close_fa4(out_i, ref_i, ref_i_lp, dtype=torch.bfloat16)
-    ci = get_cached_fa4_fwd_gfx1201.cache_info()
+    ci = fwd_cache.cache_info()
     assert ci.misses == 1 and ci.hits == 2
 
 
@@ -802,7 +822,7 @@ def test_fa4_fwd_input_validation_and_phase2_guards() -> None:
     """Verify invalid arguments, autograd guard, 32-bit V# limit check, and Phase 2 NotImplementedErrors."""
     from fa4_amd import FwdConfig, flash_attn_func
 
-    device = _require_gfx1201()
+    device = _require_fa4_gpu()
     q = torch.randn(1, 64, 4, 128, device=device, dtype=torch.bfloat16)
     k = torch.randn(1, 64, 4, 128, device=device, dtype=torch.bfloat16)
     v = torch.randn(1, 64, 4, 128, device=device, dtype=torch.bfloat16)
@@ -862,15 +882,15 @@ def test_fa4_fwd_thread_safe_dispatch() -> None:
     from concurrent.futures import ThreadPoolExecutor
 
     from fa4_amd import FwdConfig, flash_attn_func
-    from fa4_amd.kernels.fwd_fa4_gfx1201 import get_cached_fa4_fwd_gfx1201
 
-    device = _require_gfx1201()
+    device = _require_fa4_gpu()
+    fwd_cache = _get_active_fa4_fwd_cache()
     torch.manual_seed(89)
     q = torch.randn(1, 96, 4, 128, device=device, dtype=torch.bfloat16)
     k = torch.randn(1, 96, 4, 128, device=device, dtype=torch.bfloat16)
     v = torch.randn(1, 96, 4, 128, device=device, dtype=torch.bfloat16)
     cfg = FwdConfig(rescale_threshold=6.0)
-    get_cached_fa4_fwd_gfx1201.cache_clear()
+    fwd_cache.cache_clear()
 
     def _worker(_: int) -> torch.Tensor:
         out, _ = flash_attn_func(q, k, v, causal=True, config=cfg)

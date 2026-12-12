@@ -29,7 +29,7 @@ from .interface import (
     flash_attn_func,
     flash_attn_varlen_func,
 )
-from .kernels._common import is_rdna4_arch
+from .kernels._common import is_rdna4_arch, is_rdna35_arch, is_supported_fa4_arch
 
 __all__ = [
     "BlockSparseTensorsTorch",
@@ -50,7 +50,9 @@ __all__ = [
     "flash_attn_varlen_func",
     "get_cache_dir",
     "get_device_profile",
+    "is_rdna35_arch",
     "is_rdna4_arch",
+    "is_supported_fa4_arch",
     "precompile_shapes",
     "select_bwd_config",
     "select_fwd_config",

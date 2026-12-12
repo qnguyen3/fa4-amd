@@ -40,6 +40,7 @@ from .kernels._common import (
     _COMPILE_LOCK,
     get_device_arch,
     is_rdna4_arch,
+    is_supported_fa4_arch,
     normalize_arch,
 )
 
@@ -891,8 +892,8 @@ def precompile_cli(argv: Optional[Sequence[str]] = None) -> int:
             os.environ["FA4_AMD_CACHE_DIR"] = args.cache_dir
         if args.arch:
             norm = normalize_arch(args.arch)
-            if not is_rdna4_arch(norm):
-                parser.error(f"--arch must be gfx1200 or gfx1201, got {args.arch!r}")
+            if not is_supported_fa4_arch(norm):
+                parser.error(f"--arch must be a supported RDNA 3/3.5/4 target, got {args.arch!r}")
             os.environ["FLYDSL_GPU_ARCH"] = norm
             os.environ["COMPILE_ONLY"] = "1"
         if args.clear:

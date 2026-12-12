@@ -22,6 +22,8 @@ import torch.nn.functional as F  # noqa: E402
 
 try:
     from tests.test_fwd import (  # noqa: E402
+        _get_active_fa4_fwd_cache,
+        _require_fa4_gpu,
         _require_gfx1201,
         assert_close_fa4,
         assert_lse_close,
@@ -29,6 +31,8 @@ try:
     )
 except ImportError:
     from test_fwd import (  # type: ignore[no-redef]  # noqa: E402
+        _get_active_fa4_fwd_cache,
+        _require_fa4_gpu,
         _require_gfx1201,
         assert_close_fa4,
         assert_lse_close,
@@ -169,7 +173,7 @@ def test_phase2_varlen_thd_ragged_and_zero_len(
     """Validate packed THD varlen with ragged batches, zero-len Q/K, GQA, and sink."""
     from fa4_amd import flash_attn_varlen_func
 
-    device = _require_gfx1201()
+    device = _require_fa4_gpu()
     torch.manual_seed(101)
     qlens = [137, 0, 1, 259, 64, 19]
     klens = [191, 45, 73, 128, 0, 19]
@@ -229,7 +233,7 @@ def test_phase2_varlen_seqused_nan_isolation_and_empty_total() -> None:
     """Verify seqused_q/k NaN tail isolation, mixed 3D Q + 4D KV, and total_q == 0."""
     from fa4_amd import flash_attn_varlen_func
 
-    device = _require_gfx1201()
+    device = _require_fa4_gpu()
     torch.manual_seed(102)
     dtype = torch.bfloat16
     b, sq_max, sk_max, hq, hkv, d = 3, 64, 256, 8, 2, 128
@@ -302,9 +306,9 @@ def test_phase2_flex_score_mod_alibi_relbias_softcap() -> None:
     import flydsl.expr as fx
 
     from fa4_amd import flash_attn_func
-    from fa4_amd.kernels.fwd_fa4_gfx1201 import get_cached_fa4_fwd_gfx1201
 
-    device = _require_gfx1201()
+    device = _require_fa4_gpu()
+    fwd_cache = _get_active_fa4_fwd_cache()
     torch.manual_seed(201)
     dtype = torch.bfloat16
     b, sq, sk, hq, hkv, d = 2, 193, 211, 8, 2, 128
@@ -348,7 +352,7 @@ def test_phase2_flex_score_mod_alibi_relbias_softcap() -> None:
         th = (x >= fx.Float32(0.0)).select(abs_th, fx.Float32(0.0) - abs_th)
         return th * cap
 
-    get_cached_fa4_fwd_gfx1201.cache_clear()
+    fwd_cache.cache_clear()
     for cap_val in (25.0, 50.0):
         out_sc, lse_sc = flash_attn_func(
             q * 2.0,
@@ -365,7 +369,7 @@ def test_phase2_flex_score_mod_alibi_relbias_softcap() -> None:
         assert_close_fa4(out_sc, ref_sc, ref_sc_lp, dtype=dtype)
         assert lse_sc is not None
         assert_lse_close(lse_sc, lse_ref_sc, dtype=dtype)
-    ci = get_cached_fa4_fwd_gfx1201.cache_info()
+    ci = fwd_cache.cache_info()
     assert ci.misses == 1 and ci.hits == 1, f"expected 1 miss/1 hit across aux_scalars, got {ci}"
 
     # (C) Relative position bias table + batch bias via 2 aux_tensors
@@ -397,7 +401,7 @@ def test_phase2_flex_mask_mod_doc_prefix_and_block_sparse(
 
     from fa4_amd import create_block_sparse_tensors, flash_attn_func
 
-    device = _require_gfx1201()
+    device = _require_fa4_gpu()
     torch.manual_seed(202)
     dtype = torch.bfloat16
     b, s, hq, hkv, d = 2, 317, 8, 2, 128
@@ -497,7 +501,7 @@ def test_phase2_splitkv_decode_matches_nosplit(
     """Verify Split-KV decode (fixed and auto num_splits=0) matches num_splits=1 and FP32 ref."""
     from fa4_amd import flash_attn_func
 
-    device = _require_gfx1201()
+    device = _require_fa4_gpu()
     torch.manual_seed(301)
     q = torch.randn(2, 1, 16, 128, device=device, dtype=dtype)
     k = torch.randn(2, 2049, 4, 128, device=device, dtype=dtype)
@@ -526,9 +530,9 @@ def test_phase2_splitkv_decode_matches_nosplit(
 def test_phase2_splitkv_poisoned_empty_sink_and_cache_reuse(monkeypatch: pytest.MonkeyPatch) -> None:
     """FA4 regression (test_splitkv_sink_empty.py): NaN-poisoned O_partial + sink + empty rows."""
     from fa4_amd import flash_attn_func, flash_attn_varlen_func
-    from fa4_amd.kernels.fwd_fa4_gfx1201 import get_cached_fa4_fwd_gfx1201
 
-    device = _require_gfx1201()
+    device = _require_fa4_gpu()
+    fwd_cache = _get_active_fa4_fwd_cache()
     dtype = torch.bfloat16
     b, sq, sk, hq, hkv, d, num_splits = 2, 300, 128, 8, 2, 128, 5
     q = torch.full((b, sq, hq, d), 0.25, device=device, dtype=dtype)
@@ -582,10 +586,10 @@ def test_phase2_splitkv_poisoned_empty_sink_and_cache_reuse(monkeypatch: pytest.
     torch.testing.assert_close(lse_v[:, 1], sink, atol=1e-4, rtol=0)
 
     # Changing runtime num_splits (2, 4, 8) must reuse 1 compiled HSACO!
-    get_cached_fa4_fwd_gfx1201.cache_clear()
+    fwd_cache.cache_clear()
     for ns in (2, 4, 8):
         flash_attn_func(q[:, :1], k, v, causal=True, num_splits=ns, return_lse=True)
-    ci = get_cached_fa4_fwd_gfx1201.cache_info()
+    ci = fwd_cache.cache_info()
     assert ci.misses == 1 and ci.hits == 2, f"expected dynamic num_splits reuse, got {ci}"
 
 
@@ -594,7 +598,7 @@ def test_phase2_standalone_flash_attn_combine() -> None:
     """Validate standalone flash_attn_combine for dense and varlen layouts."""
     from fa4_amd import flash_attn_combine
 
-    device = _require_gfx1201()
+    device = _require_fa4_gpu()
     torch.manual_seed(302)
     s_cnt, b, sq, h, d = 6, 2, 13, 8, 128
     op = torch.randn(s_cnt, b, sq, h, d, device=device, dtype=torch.float32)
@@ -765,7 +769,7 @@ def test_phase2_large_and_asymmetric_head_dims(
     """Validate D=256, MLA asymmetric (192, 128), and non-pow2 head dims (72, 80, 96)."""
     from fa4_amd import flash_attn_func
 
-    device = _require_gfx1201()
+    device = _require_fa4_gpu()
     torch.manual_seed(501)
     q = torch.randn(2, 193, 8, head_dim_qk, device=device, dtype=dtype)
     k = torch.randn(2, 257, 2, head_dim_qk, device=device, dtype=dtype)
@@ -792,9 +796,11 @@ def test_phase2_adversarial_edge_cases() -> None:
         create_block_sparse_tensors,
         flash_attn_func,
         flash_attn_varlen_func,
+        is_rdna4_arch,
     )
 
-    device = _require_gfx1201()
+    device = _require_fa4_gpu()
+    arch = torch.cuda.get_device_properties(0).gcnArchName.lower().split(":")[0]
     torch.manual_seed(601)
     dtype = torch.bfloat16
 
@@ -908,21 +914,22 @@ def test_phase2_adversarial_edge_cases() -> None:
         assert_close_fa4(out_gd[s0:s1][None], rf_i[None], rf_i[None].to(dtype), dtype=dtype, min_atol=1.5e-2)
 
     # (5) FP8 with D=80, non-contiguous BSHD view, score_mod + mask_mod + block_sparse
-    qkv8 = (torch.randn(1, 256, 3, 4, 80, device=device) * 0.5).to(torch.float8_e4m3fn)
-    q8v, k8v, v8v = qkv8[:, :, 0], qkv8[:, :, 1], qkv8[:, :, 2]
-    assert not q8v.is_contiguous()
-    bs_fp8 = create_block_sparse_tensors(
-        lambda bi, hi, qi, ki: qi >= ki, 1, 1, 256, 256, block_size=(128, 64), device=device
-    )
+    if is_rdna4_arch(arch):
+        qkv8 = (torch.randn(1, 256, 3, 4, 80, device=device) * 0.5).to(torch.float8_e4m3fn)
+        q8v, k8v, v8v = qkv8[:, :, 0], qkv8[:, :, 1], qkv8[:, :, 2]
+        assert not q8v.is_contiguous()
+        bs_fp8 = create_block_sparse_tensors(
+            lambda bi, hi, qi, ki: qi >= ki, 1, 1, 256, 256, block_size=(128, 64), device=device
+        )
 
-    def fp8_causal_mask(b_idx, h_idx, q_idx, kv_idx, seqlen_info, aux_tensors):
-        return q_idx >= kv_idx
+        def fp8_causal_mask(b_idx, h_idx, q_idx, kv_idx, seqlen_info, aux_tensors):
+            return q_idx >= kv_idx
 
-    out_f8_sp, _ = flash_attn_func(
-        q8v, k8v, v8v, mask_mod=fp8_causal_mask, block_sparse_tensors=bs_fp8
-    )
-    ref_f8_sp, _ = _eager_asym_reference(q8v.float(), k8v.float(), v8v.float(), causal=True)
-    _assert_fp8_close(out_f8_sp, ref_f8_sp, min_cosine=0.999)
+        out_f8_sp, _ = flash_attn_func(
+            q8v, k8v, v8v, mask_mod=fp8_causal_mask, block_sparse_tensors=bs_fp8
+        )
+        ref_f8_sp, _ = _eager_asym_reference(q8v.float(), k8v.float(), v8v.float(), causal=True)
+        _assert_fp8_close(out_f8_sp, ref_f8_sp, min_cosine=0.999)
 
     # (6) D=256 varlen + Split-KV
     cu256 = torch.tensor([0, 97, 230], dtype=torch.int32, device=device)
@@ -951,9 +958,10 @@ def test_phase2_review_score_mod_softcap_and_4d_max_seqlen_lse() -> None:
     """Regression: score_mod + softcap single-scaling & -inf preservation, plus 4D max_seqlen_q < Sq LSE."""
     import flydsl.expr as fx
 
-    from fa4_amd import flash_attn_func, flash_attn_varlen_func
+    from fa4_amd import flash_attn_func, flash_attn_varlen_func, is_rdna4_arch
 
-    device = _require_gfx1201()
+    device = _require_fa4_gpu()
+    arch = torch.cuda.get_device_properties(0).gcnArchName.lower().split(":")[0]
     torch.manual_seed(701)
 
     # (1) BF16 & FP8 score_mod (including -inf causal mask) combined with softcap > 0
@@ -976,14 +984,15 @@ def test_phase2_review_score_mod_softcap_and_4d_max_seqlen_lse() -> None:
     assert lse_bf is not None
     assert_lse_close(lse_bf, torch.logsumexp(s_ref, dim=-1), dtype=torch.bfloat16)
 
-    q8 = (q.float() * 0.5).to(torch.float8_e4m3fn)
-    k8 = (k.float() * 0.5).to(torch.float8_e4m3fn)
-    v8 = (v.float() * 0.5).to(torch.float8_e4m3fn)
-    out_fp8, _ = flash_attn_func(q8, k8, v8, softcap=10.0, score_mod=bias_and_causal_sm, return_lse=True)
-    s_ref8 = torch.matmul(q8.float().transpose(1, 2), k8.float().transpose(1, 2).transpose(-2, -1)) / math.sqrt(64) + 0.5
-    s_ref8 = (10.0 * torch.tanh(s_ref8 / 10.0)).masked_fill((qi < ki)[None, None], float("-inf"))
-    ref_fp8 = torch.matmul(torch.softmax(s_ref8, dim=-1), v8.float().transpose(1, 2)).transpose(1, 2).contiguous()
-    _assert_fp8_close(out_fp8, ref_fp8, min_cosine=0.999)
+    if is_rdna4_arch(arch):
+        q8 = (q.float() * 0.5).to(torch.float8_e4m3fn)
+        k8 = (k.float() * 0.5).to(torch.float8_e4m3fn)
+        v8 = (v.float() * 0.5).to(torch.float8_e4m3fn)
+        out_fp8, _ = flash_attn_func(q8, k8, v8, softcap=10.0, score_mod=bias_and_causal_sm, return_lse=True)
+        s_ref8 = torch.matmul(q8.float().transpose(1, 2), k8.float().transpose(1, 2).transpose(-2, -1)) / math.sqrt(64) + 0.5
+        s_ref8 = (10.0 * torch.tanh(s_ref8 / 10.0)).masked_fill((qi < ki)[None, None], float("-inf"))
+        ref_fp8 = torch.matmul(torch.softmax(s_ref8, dim=-1), v8.float().transpose(1, 2)).transpose(1, 2).contiguous()
+        _assert_fp8_close(out_fp8, ref_fp8, min_cosine=0.999)
 
     # (2) 4D padded seqused_q + explicit max_seqlen_q < q.shape[1] (unsplit & Split-KV, BF16 & FP8)
     q4 = torch.randn(2, 64, 4, 64, device=device, dtype=torch.bfloat16)
@@ -1004,19 +1013,20 @@ def test_phase2_review_score_mod_softcap_and_4d_max_seqlen_lse() -> None:
             assert_close_fa4(o4[bi : bi + 1, :sq_i], r_i, rlp_i, dtype=torch.bfloat16)
             assert_lse_close(l4[bi : bi + 1, :, :sq_i], lr_i, dtype=torch.bfloat16)
 
-    q4_8 = (q4.float() * 0.5).to(torch.float8_e4m3fn)
-    k4_8 = (k4.float() * 0.5).to(torch.float8_e4m3fn)
-    v4_8 = (v4.float() * 0.5).to(torch.float8_e4m3fn)
-    o4_8, l4_8 = flash_attn_varlen_func(
-        q4_8, k4_8, v4_8, seqused_q=su_q, max_seqlen_q=30, num_splits=2, return_lse=True
-    )
-    assert l4_8 is not None and l4_8.shape == (2, 4, 64)
-    for bi, sq_i in enumerate((20, 30)):
-        r_i, lr_i = _eager_asym_reference(
-            q4_8[bi : bi + 1, :sq_i].float(), k4_8[bi : bi + 1].float(), v4_8[bi : bi + 1].float()
+    if is_rdna4_arch(arch):
+        q4_8 = (q4.float() * 0.5).to(torch.float8_e4m3fn)
+        k4_8 = (k4.float() * 0.5).to(torch.float8_e4m3fn)
+        v4_8 = (v4.float() * 0.5).to(torch.float8_e4m3fn)
+        o4_8, l4_8 = flash_attn_varlen_func(
+            q4_8, k4_8, v4_8, seqused_q=su_q, max_seqlen_q=30, num_splits=2, return_lse=True
         )
-        _assert_fp8_close(o4_8[bi : bi + 1, :sq_i], r_i, min_cosine=0.999)
-        assert (l4_8[bi : bi + 1, :, :sq_i] - lr_i).abs().max().item() < 0.05
+        assert l4_8 is not None and l4_8.shape == (2, 4, 64)
+        for bi, sq_i in enumerate((20, 30)):
+            r_i, lr_i = _eager_asym_reference(
+                q4_8[bi : bi + 1, :sq_i].float(), k4_8[bi : bi + 1].float(), v4_8[bi : bi + 1].float()
+            )
+            _assert_fp8_close(o4_8[bi : bi + 1, :sq_i], r_i, min_cosine=0.999)
+            assert (l4_8[bi : bi + 1, :, :sq_i] - lr_i).abs().max().item() < 0.05
 
 
 @pytest.mark.fa4
@@ -1029,9 +1039,11 @@ def test_phase2_review_block_sparse_and_aux_regressions() -> None:
         FwdConfig,
         create_block_sparse_tensors,
         flash_attn_func,
+        is_rdna4_arch,
     )
 
-    device = _require_gfx1201()
+    device = _require_fa4_gpu()
+    arch = torch.cuda.get_device_properties(0).gcnArchName.lower().split(":")[0]
     torch.manual_seed(702)
     dtype = torch.bfloat16
 
@@ -1112,22 +1124,23 @@ def test_phase2_review_block_sparse_and_aux_regressions() -> None:
     ref_pg_lp, _ = eager_attention_reference(qg, kg, vg, causal=True, compute_dtype=dtype)
     assert_close_fa4(out_pg, ref_pg, ref_pg_lp, dtype=dtype)
 
-    out_pg8, _ = flash_attn_func(
-        (qg.float() * 0.5).to(torch.float8_e4m3fn),
-        (kg.float() * 0.5).to(torch.float8_e4m3fn),
-        (vg.float() * 0.5).to(torch.float8_e4m3fn),
-        mask_mod=mm_causal,
-        block_sparse_tensors=bs64,
-        pack_gqa=True,
-        config=FwdConfig(block_m=128),
-    )
-    ref_pg8, _ = _eager_asym_reference(
-        (qg.float() * 0.5).to(torch.float8_e4m3fn).float(),
-        (kg.float() * 0.5).to(torch.float8_e4m3fn).float(),
-        (vg.float() * 0.5).to(torch.float8_e4m3fn).float(),
-        causal=True,
-    )
-    _assert_fp8_close(out_pg8, ref_pg8, min_cosine=0.999)
+    if is_rdna4_arch(arch):
+        out_pg8, _ = flash_attn_func(
+            (qg.float() * 0.5).to(torch.float8_e4m3fn),
+            (kg.float() * 0.5).to(torch.float8_e4m3fn),
+            (vg.float() * 0.5).to(torch.float8_e4m3fn),
+            mask_mod=mm_causal,
+            block_sparse_tensors=bs64,
+            pack_gqa=True,
+            config=FwdConfig(block_m=128),
+        )
+        ref_pg8, _ = _eager_asym_reference(
+            (qg.float() * 0.5).to(torch.float8_e4m3fn).float(),
+            (kg.float() * 0.5).to(torch.float8_e4m3fn).float(),
+            (vg.float() * 0.5).to(torch.float8_e4m3fn).float(),
+            causal=True,
+        )
+        _assert_fp8_close(out_pg8, ref_pg8, min_cosine=0.999)
 
     # (5) 7-arg score_mod + 7-arg mask_mod with aux_scalars + broadcast/strided/bool aux_tensors
     aux_bcast = torch.tensor([0.2], device=device, dtype=torch.float32).expand(4)

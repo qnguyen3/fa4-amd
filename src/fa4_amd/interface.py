@@ -104,7 +104,16 @@ def _dispatch_fwd(
     eff_pack_gqa = pack_gqa if pack_gqa is not None else cfg.pack_gqa
     is_fp8 = _validate_scales_dispatch(q, scales)
 
+    from .kernels._common import get_device_arch, is_rdna35_arch
+
+    dev_idx = q.device.index if q.device.index is not None else torch.cuda.current_device()
+    arch = get_device_arch(dev_idx)
+
     if is_fp8:
+        if is_rdna35_arch(arch):
+            raise NotImplementedError(
+                f"Native FP8 WMMA is not supported on {arch!r} (RDNA 3/3.5 supports BF16/FP16 WMMA)"
+            )
         from .kernels.fwd_fa4_fp8_gfx1201 import run_fa4_fp8_fwd_gfx1201
 
         return run_fa4_fp8_fwd_gfx1201(
@@ -138,9 +147,12 @@ def _dispatch_fwd(
             q_in_lds=cfg.q_in_lds,
         )
 
-    from .kernels.fwd_fa4_gfx1201 import run_fa4_fwd_gfx1201
+    if is_rdna35_arch(arch):
+        from .kernels.fwd_fa4_gfx1151 import run_fa4_fwd_gfx1151 as _run_fwd
+    else:
+        from .kernels.fwd_fa4_gfx1201 import run_fa4_fwd_gfx1201 as _run_fwd
 
-    return run_fa4_fwd_gfx1201(
+    return _run_fwd(
         q,
         k,
         v,

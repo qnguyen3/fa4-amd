@@ -20,8 +20,12 @@ from flydsl.utils import env as _fly_env
 LOG2E = 1.4426950408889634
 LN2 = 0.6931471805599453
 RDNA4_ARCHES = ("gfx1200", "gfx1201")
+RDNA35_ARCHES = ("gfx1150", "gfx1151")
+RDNA3_ARCHES = ("gfx1100", "gfx1101", "gfx1102", "gfx1103")
+SUPPORTED_FA4_ARCHES = RDNA4_ARCHES + RDNA35_ARCHES + RDNA3_ARCHES
 RDNA4_LDS_CAPACITY_BYTES = 65536
 GFX1201_LDS_CAPACITY_BYTES = RDNA4_LDS_CAPACITY_BYTES
+GFX1151_LDS_CAPACITY_BYTES = RDNA4_LDS_CAPACITY_BYTES
 # AMDGPU V# buffer descriptors use 32-bit byte offsets/num_records; cap at 2 GiB
 # per (batch, kv_head) slice to stay safe against both signed and unsigned wrap.
 MAX_BUFFER_DESC_BYTES = (1 << 31) - 1
@@ -128,6 +132,16 @@ def is_rdna4_arch(arch: str) -> bool:
     return normalize_arch(arch) in RDNA4_ARCHES
 
 
+def is_rdna35_arch(arch: str) -> bool:
+    """Return True if ``arch`` is an AMD RDNA 3 / RDNA 3.5 target (e.g. ``gfx1151`` Strix Halo)."""
+    return normalize_arch(arch) in (RDNA35_ARCHES + RDNA3_ARCHES)
+
+
+def is_supported_fa4_arch(arch: str) -> bool:
+    """Return True if ``arch`` is a supported RDNA 4 or RDNA 3/3.5 WMMA target."""
+    return normalize_arch(arch) in SUPPORTED_FA4_ARCHES
+
+
 @lru_cache(maxsize=16)
 def _device_arch_from_torch(device_index: int) -> str:
     import torch
@@ -149,14 +163,24 @@ def get_device_arch(device_index: int) -> str:
     return _device_arch_from_torch(device_index)
 
 
+def check_fa4_arch(device_index: int) -> str:
+    """Validate that ``device_index`` (or ``COMPILE_ONLY`` target) is a supported RDNA 3/3.5/4 GPU."""
+    arch = get_device_arch(device_index)
+    if not is_supported_fa4_arch(arch):
+        raise ValueError(
+            f"fa4_amd requires an AMD RDNA 3/3.5/4 GPU ({'/'.join(SUPPORTED_FA4_ARCHES)}), "
+            f"got {arch!r}."
+        )
+    return arch
+
+
 def check_rdna4_arch(device_index: int) -> str:
     """Validate that ``device_index`` (or ``COMPILE_ONLY`` target) is RDNA 4 (gfx1200/gfx1201)."""
     arch = get_device_arch(device_index)
     if not is_rdna4_arch(arch):
         raise ValueError(
-            f"fa4_amd requires an AMD RDNA 4 GPU ({'/'.join(RDNA4_ARCHES)}), "
-            f"got {arch!r}. If your host also exposes an iGPU (e.g. gfx1103), "
-            f"pin HIP_VISIBLE_DEVICES=0 to select the discrete RDNA 4 GPU."
+            f"fa4_amd RDNA 4 kernel requires ({'/'.join(RDNA4_ARCHES)}), "
+            f"got {arch!r}."
         )
     return arch
 
@@ -171,9 +195,9 @@ def _device_num_cus_from_torch(device_index: int) -> int:
     import torch
 
     props = torch.cuda.get_device_properties(device_index)
-    # On RDNA 4 (gfx1200/gfx1201), HIP multi_processor_count reports WGPs (2 CUs per WGP).
+    # On RDNA 3/3.5 (gfx11xx) and RDNA 4 (gfx12xx), HIP multi_processor_count reports WGPs (2 CUs per WGP).
     arch = normalize_arch(props.gcnArchName)
-    if arch.startswith("gfx12"):
+    if arch.startswith(("gfx11", "gfx12")):
         return int(props.multi_processor_count) * 2
     return int(props.multi_processor_count)
 
@@ -187,6 +211,10 @@ def get_device_num_cus(device_index: int) -> int:
         except Exception:  # noqa: BLE001
             hw_arch = ""
         if target != hw_arch:
+            if target == "gfx1151":
+                return 40
+            if target == "gfx1150":
+                return 16
             return 32 if target == "gfx1200" else 64
     return _device_num_cus_from_torch(device_index)
 
