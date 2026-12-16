@@ -78,7 +78,12 @@ The package and install command are the same; Strix Halo needs a ROCm / PyTorch 
    # -> gfx1151 True   (the arch name may carry a feature suffix such as :xnack-)
    ```
 
-4. **Precompile BF16/FP16 shapes only.** The built-in `llm` and `dit` profiles include FP8 shapes, and `training` runs the backward pass. Neither is supported on `gfx1151`, and the FP8 shapes stop `fa4-amd-precompile` with `NotImplementedError`. Precompile through the Python API instead:
+4. **Precompile.** The CLI works on `gfx1151`. It builds the `llm` and `dit` profiles in BF16/FP16 forward form and skips the specs Strix Halo cannot run: FP8 specs (no FP8 WMMA on RDNA 3.5) and `backward=True` specs (the backward pass is not verified there). Each skipped spec prints one `skip` line with its reason. The run still exits 0, and the summary reports the count as `skipped_shapes`:
+   ```bash
+   HIP_VISIBLE_DEVICES=0 fa4-amd-precompile --profiles llm dit
+   # the training profile is all backward, so on gfx1151 it compiles nothing
+   ```
+   The `training` profile builds nothing on `gfx1151`, since every entry is a backward pass. Use the Python API for a custom list of BF16/FP16 forward shapes:
    ```python
    from fa4_amd import precompile_shapes
    precompile_shapes([
@@ -87,7 +92,7 @@ The package and install command are the same; Strix Halo needs a ROCm / PyTorch 
        {"dtype": "bf16", "head_dim": 256, "group_size": 8, "causal": True, "seqlen_q": 2048, "seqlen_kv": 2048},
    ])
    ```
-   To cross-compile for `gfx1151` from another machine, run the same script with `FLYDSL_GPU_ARCH=gfx1151 COMPILE_ONLY=1`. `fa4-amd-precompile --arch gfx1151` accepts the arch, but every built-in profile contains FP8 shapes or the backward pass.
+   To cross-compile for `gfx1151` from another machine, run the same CLI with `--arch gfx1151` (it sets `FLYDSL_GPU_ARCH` and `COMPILE_ONLY=1`), or run the Python script above with those two variables set. The same skip rule applies.
 
 ---
 
@@ -260,21 +265,87 @@ Hardware: **AMD Ryzen AI Max+ 395** with integrated **Radeon 8060S** (`gfx1151`,
 | Single-launch split-KV decode + standalone `flash_attn_combine` | ✅ verified |
 | Large & asymmetric head dims, incl. `D=256` with zero VGPR spills (`Q_IN_LDS`) | ✅ verified |
 | Adversarial / regression cases, thread-safe dispatch, in-process kernel cache reuse | ✅ verified |
-| `torch.compile(fullgraph=True)`, HIP Graph capture/replay, persistent disk cache across restarts | ⚠️ not verified (`tests/test_phase4.py` requires RDNA 4 and skips on `gfx1151`) |
+| HIP Graph capture/replay of the decode step | ✅ verified in `bench/bench_gfx1151.py`: all 18 end-to-end cells decode with `hip_graph`, and replayed logits match eager exactly (cosine 1.000000, max diff 0) |
+| AOT precompile (`fa4-amd-precompile --profiles llm dit`) | ✅ verified: compiles the forward BF16/FP16 shapes and skips the FP8 and backward specs with a message (`tests/test_precompile_filter.py`) |
+| `torch.compile(fullgraph=True)`, persistent disk cache reuse across restarts | ⚠️ not verified (`tests/test_phase4.py` requires RDNA 4 and skips on `gfx1151`) |
 | FP8 E4M3FN forward | ❌ not supported (no FP8 WMMA on RDNA 3.5; raises `NotImplementedError`) |
 | Backward pass / training | ⚠️ not verified (dispatches to the RDNA 4 kernels) |
 | Autotuner (`bench/autotune_rdna4.py`) | ⚠️ RDNA 4 only; `gfx1151` uses the built-in heuristic tiles |
 
 **Tests:** `tests/test_fwd.py` + `tests/test_fwd_phase2.py` give **265 / 265 passing** (all non-FP8 forward tests) on the Radeon 8060S.
 
-### Measured performance (BF16, `D=128`)
+### Benchmarks on `gfx1151`
 
-| Workload | `fa4-amd` on `gfx1151` | Reference |
-| :--- | :---: | :--- |
-| Prefill, 8K context | **38.4 TFLOP/s** | **5.08×** PyTorch SDPA on the same GPU; ~65% of the 59 TFLOP/s spec peak, ~87% of the ~44 TFLOP/s sustained figure |
-| Split-KV decode (`S_q = 1`), 32K context | **184 GB/s** effective | ~81% of the ~228 GB/s measured bandwidth |
+Measured with `bench/bench_gfx1151.py` (see [Reproducing](#reproducing-the-strix-halo-benchmarks)) on a Ryzen AI Max+ 395 / Radeon 8060S, 128 GB, inside `strix-halo/torch-base` (PyTorch 2.16.0a0+rocm10.3.0, HIP 7.18). Every number is a median over GPU-event timings with a 128 MB buffer zeroed between iterations (larger than the 32 MB MALL), so the KV cache is not served from cache. The baseline is PyTorch `scaled_dot_product_attention` on the same GPU; its backend was probed as `FLASH_ATTENTION` (AOTriton) in every attention cell.
 
-These are the two shapes measured during the port. A full sweep (the R9700 tables above, run with `bench/bench_fwd.py` / `bench/bench_phase2.py`) has not been run on `gfx1151` yet.
+#### End-to-end LLM: read (prefill) and write (decode) tokens/s
+
+A Llama-architecture decoder at the real Llama-3.2-1B and Llama-3.1-8B shapes (random BF16 weights, batch 1). Only the attention backend changes between columns. **Read** is one full prefill of the whole context. **Write** is one decode step with that many tokens already in the KV cache, replayed through a HIP Graph.
+
+PyTorch SDPA has two ways to run grouped-query attention, and neither is faster everywhere on this ROCm build. Native `enable_gqa=True` is faster for decode. Expanding K/V to all query heads first is much faster for long prefill: at 8B 64K, native GQA reads at only 111 tok/s against 823 tok/s expanded. Each SDPA cell below shows the **faster** of the two, so the speedups are against SDPA's best.
+
+| Model | Context | Read tok/s, `fa4-amd` | Read tok/s, best SDPA | Read speedup | Write tok/s, `fa4-amd` | Write tok/s, best SDPA | Write speedup |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Llama-3.2-1B | 2K | **10,101** | 9,838 (native) | 1.03× | **60.3** | 56.3 (native) | 1.07× |
+| Llama-3.2-1B | 8K | **9,406** | 8,537 (native) | 1.10× | **57.2** | 46.2 (native) | 1.24× |
+| Llama-3.2-1B | 32K | **6,462** | 5,351 (expanded) | 1.21× | **48.1** | 26.8 (native) | 1.79× |
+| Llama-3.2-1B | 64K | **4,502** | 3,523 (expanded) | 1.28× | **39.8** | 17.5 (native) | 2.28× |
+| Llama-3.2-1B | 128K | **2,801** | 1,996 (expanded) | 1.40× | **29.2** | 10.5 (native) | 2.78× |
+| Llama-3.1-8B | 2K | **1,803** | 1,700 (native) | 1.06× | **13.5** | 13.0 (native) | 1.04× |
+| Llama-3.1-8B | 8K | **1,721** | 1,590 (expanded) | 1.08× | **12.9** | 11.7 (native) | 1.11× |
+| Llama-3.1-8B | 32K | **1,306** | 1,143 (expanded) | 1.14× | **11.0** | 8.1 (native) | 1.37× |
+| Llama-3.1-8B | 64K | **986** | 823 (expanded) | 1.20× | **9.2** | 5.8 (native) | 1.60× |
+
+The gain grows with context because attention's share of the step grows. At 2K the 8B model is bound by its weight-streaming matmuls (~16 GB per token at ~228 GB/s), and attention is a small part of the step. The `fa4-amd` numbers are stable: two separate full runs agree within 1.6%. The expanded-SDPA numbers come from the earlier of those two runs, on the same machine and software.
+
+**Accuracy.** For each cell, the first decode step's logits match between SDPA and `fa4-amd` on the top-1 token in 18 of 18 cells (cosine ≥ 0.9986). The last-token prefill logits match on top-1 in 8 of 9 model/context pairs. The exception is 8B at 64K: the two backends rank the same two tokens in opposite order, and the gap is 0.031 logits, a near-tie in BF16. The next decode step there agrees with a top-2 gap of 0.91.
+
+#### Attention-only prefill (BF16 forward)
+
+Native-GQA SDPA was as fast as or faster than expanded K/V on every attention-only prefill shape, so SDPA here runs native (`enable_gqa=True`) for grouped cases.
+
+| Shape (`B=1`) | `fa4-amd` ms | TFLOP/s | % of 59.4 TF peak | SDPA ms | Speedup |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| MHA 32 heads, D=128, 2K causal | 1.28 | 26.9 | 45% | 1.83 | 1.43× |
+| MHA 32 heads, D=128, 4K causal | 5.22 | 26.3 | 44% | 5.88 | 1.13× |
+| MHA 32 heads, D=128, 8K causal | 22.81 | 24.1 | 41% | 21.33 | 0.94× |
+| GQA 32/8, D=128, 2K causal | 1.16 | 29.5 | 50% | 1.72 | 1.48× |
+| GQA 32/8, D=128, 4K causal | 3.89 | 35.3 | 59% | 5.67 | 1.46× |
+| GQA 32/8, D=128, 8K causal | 14.72 | **37.3** | **63%** | 20.86 | 1.42× |
+| MHA 32 heads, D=128, 2K non-causal | 2.83 | 24.3 | 41% | 2.53 | 0.90× |
+| DiT 24 heads, D=128, 4K | 6.12 | 33.7 | 57% | 7.16 | 1.17× |
+| DiT 38 heads, D=64, 2K | 1.18 | 34.6 | 58% | 1.55 | 1.32× |
+| Qwen-style GQA 16/2, D=256, 2K causal | 1.69 | 20.3 | 34% | 2.74 | 1.62× |
+| Qwen-style GQA 16/2, D=256, 8K causal | 22.26 | 24.7 | 42% | 38.25 | 1.72× |
+
+`fa4-amd` is fastest on GQA and on `D=256`. For full-MHA causal at 8K and non-causal 2K, SDPA's AOTriton kernel is faster (0.94× and 0.90×). The best case, GQA at 8K, reaches 37.3 TFLOP/s, about 85% of the ~44 TFLOP/s the chip sustains at its power limit. The output error against an FP32 reference matches SDPA's in every cell (cosine 0.999997 or better).
+
+#### Split-KV decode (`S_q = 1`, BF16)
+
+GB/s counts each unique K/V byte once, against ~228 GB/s measured and 256 GB/s spec. `num_splits=0` is the automatic, CU-aware split count.
+
+| Shape | KV length | `fa4-amd` ms | GB/s | % of 228 GB/s | vs `num_splits=1` | vs SDPA (native GQA) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| B=1, Hq/Hkv 32/8, D=128 | 8K | 0.316 | 106 | 47% | 0.97× | 1.42× |
+| B=1, Hq/Hkv 32/8, D=128 | 16K | 0.454 | 148 | 65% | 1.16× | 1.83× |
+| B=1, Hq/Hkv 32/8, D=128 | 32K | 0.726 | 185 | 81% | 1.35× | 2.19× |
+| B=1, Hq/Hkv 32/8, D=128 | 64K | 1.271 | **211** | **93%** | 1.62× | 2.45× |
+| B=4, Hq/Hkv 16/4, D=128 | 16K | 0.779 | 172 | 76% | 0.94× | 1.45× |
+| B=1, Hq/Hkv 16/2, D=256 | 32K | 0.478 | 140 | 62% | 9.88× | 6.58× |
+
+The decode kernel reaches 93% of measured memory bandwidth at 64K. Splitting matters most when there are few KV heads: with 2 KV heads at `D=256`, a single split leaves most of the 40 CUs idle, and the auto split is 9.9× faster. At 8K, and at B=4 16K, the split adds a little overhead (0.97× and 0.94×). Accuracy against FP32 matches SDPA in every cell.
+
+#### Reproducing the Strix Halo benchmarks
+
+```bash
+# Inside the container from "Strix Halo (gfx1151) Setup", from the repo root:
+python3 bench/bench_gfx1151.py --selftest                       # offline check of the report writer (no GPU)
+python3 bench/bench_gfx1151.py --quick --out bench/results/smoke      # ~1 minute smoke run
+python3 bench/bench_gfx1151.py --sections 1,2 --out bench/results/attn   # attention tables (~1 minute)
+python3 bench/bench_gfx1151.py --sections 3 --iters 10 --decode-iters 30 --out bench/results/e2e   # end to end (~5 h)
+```
+
+Each run writes `PREFIX.json` (raw data, environment, the SDPA backend and GQA mode of every cell) and `PREFIX.md` (these tables). An OOM or failing cell is recorded with its error and the run continues. Most of the ~5 hours of the end-to-end run is the native-GQA SDPA baseline at long context: 8B 64K takes ~10 minutes per prefill. `fa4-amd` alone finishes much sooner. The 1B model at 128K peaks at ~12 GiB of GPU memory and the 8B model at 64K at ~23 GiB.
 ---
 
 ## Persistent Disk Cache, Autotuning & Environment Variables

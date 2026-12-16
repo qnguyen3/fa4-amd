@@ -38,3 +38,6 @@ traces/
 
 # Local planning docs
 plans/
+
+# benchmark outputs (gfx1151 harness)
+bench/results/

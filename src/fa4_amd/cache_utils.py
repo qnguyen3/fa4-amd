@@ -39,6 +39,7 @@ from flydsl.utils import env as _fly_env
 from .kernels._common import (
     _COMPILE_LOCK,
     get_device_arch,
+    is_rdna35_arch,
     is_rdna4_arch,
     is_supported_fa4_arch,
     normalize_arch,
@@ -792,13 +793,67 @@ DEFAULT_PRECOMPILE_PROFILES: Dict[str, List[Dict[str, Any]]] = {
 }
 
 
+def _spec_label(spec: Dict[str, Any]) -> str:
+    """Short human-readable tag for one precompile spec (used in progress and skip lines)."""
+    tag = "fwd+bwd" if bool(spec.get("backward", False)) else "fwd"
+    return (
+        f"{tag:<7} {spec.get('dtype', 'bf16'):<4} D={int(spec.get('head_dim', 128))} "
+        f"g={int(spec.get('group_size', 1))} causal={int(bool(spec.get('causal', False)))} "
+        f"Sq={int(spec.get('seqlen_q', 1024))} Skv={int(spec.get('seqlen_kv', spec.get('seqlen_q', 1024)))} "
+        f"splits={int(spec.get('num_splits', 1))}"
+    )
+
+
+def filter_precompile_specs(
+    specs: Iterable[Dict[str, Any]], arch: str
+) -> Tuple[List[Dict[str, Any]], List[Tuple[Dict[str, Any], str]]]:
+    """Split precompile specs into ``(kept, skipped)`` for the target ``arch``. Pure: no device needed.
+
+    On RDNA 3 / 3.5 (``gfx1150``, ``gfx1151``, ``gfx110x``) there is no FP8 WMMA and the backward pass is not
+    verified, so ``dtype == 'fp8'`` and ``backward=True`` specs are skipped with a reason. Every other arch
+    (RDNA 4) keeps all specs unchanged.
+    """
+    rdna35 = is_rdna35_arch(arch)
+    kept: List[Dict[str, Any]] = []
+    skipped: List[Tuple[Dict[str, Any], str]] = []
+    for spec in specs:
+        if rdna35 and spec.get("dtype", "bf16") == "fp8":
+            skipped.append((spec, f"fp8 has no WMMA path on {normalize_arch(arch)} (RDNA 3/3.5)"))
+        elif rdna35 and bool(spec.get("backward", False)):
+            skipped.append((spec, f"backward pass is not verified on {normalize_arch(arch)} (RDNA 3/3.5)"))
+        else:
+            kept.append(spec)
+    return kept, skipped
+
+
+def _precompile_target_arch(device: str) -> str:
+    """Arch that the precompiled kernels are built for: FLYDSL_GPU_ARCH under COMPILE_ONLY, else the device arch.
+
+    The compile-only override is resolved before torch is touched, so a GPU-less host (COMPILE_ONLY=1 with
+    FLYDSL_GPU_ARCH set) can run the spec filter and return normally.
+    """
+    if _fly_env.compile.compile_only:
+        override = os.environ.get("FLYDSL_GPU_ARCH", "").strip()
+        if override:
+            return normalize_arch(override)
+    import torch
+
+    dev = torch.device(device)
+    idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    return get_device_arch(idx)
+
+
 def precompile_shapes(
     shapes: Iterable[Dict[str, Any]],
     *,
     device: str = "cuda",
     verbose: bool = True,
 ) -> Dict[str, Any]:
-    """AOT-compile and cache a list of attention shapes into ``get_cache_dir()``."""
+    """AOT-compile and cache a list of attention shapes into ``get_cache_dir()``.
+
+    Specs the target arch cannot build (see ``filter_precompile_specs``) are skipped with one printed line
+    each and counted in ``skipped_shapes``; the call still returns normally.
+    """
     import torch
 
     from .interface import flash_attn_bwd, flash_attn_func
@@ -806,7 +861,10 @@ def precompile_shapes(
 
     compiled = 0
     t_start = time.perf_counter()
-    for spec in shapes:
+    kept, skipped = filter_precompile_specs(list(shapes), _precompile_target_arch(device))
+    for spec, reason in skipped:
+        print(f"[fa4-amd-precompile] skip {_spec_label(spec)}: {reason}")
+    for spec in kept:
         dtype_name = spec.get("dtype", "bf16")
         d = int(spec.get("head_dim", 128))
         d_v = int(spec.get("head_dim_v", d))
@@ -852,7 +910,12 @@ def precompile_shapes(
     if torch.cuda.is_available() and not _fly_env.compile.compile_only:
         torch.cuda.synchronize()
     elapsed_s = time.perf_counter() - t_start
-    return {"compiled_shapes": compiled, "elapsed_s": elapsed_s, **cache_stats()}
+    return {
+        "compiled_shapes": compiled,
+        "skipped_shapes": len(skipped),
+        "elapsed_s": elapsed_s,
+        **cache_stats(),
+    }
 
 
 def precompile_cli(argv: Optional[Sequence[str]] = None) -> int:
@@ -907,6 +970,8 @@ def precompile_cli(argv: Optional[Sequence[str]] = None) -> int:
             shapes.extend(DEFAULT_PRECOMPILE_PROFILES[p])
 
         summary = precompile_shapes(shapes, verbose=not args.quiet)
+        if summary["skipped_shapes"] and not args.quiet:
+            print(f"[fa4-amd-precompile] skipped {summary['skipped_shapes']} shape(s) unsupported on this arch")
         if not args.quiet:
             print(
                 f"[fa4-amd-precompile] Done: {summary['compiled_shapes']} shapes in "
@@ -937,6 +1002,7 @@ __all__ = [
     "is_disk_cache_enabled",
     "parse_amdgpu_kernel_stats",
     "precompile_cli",
+    "filter_precompile_specs",
     "precompile_shapes",
     "reset_cache_stats",
     "reset_last_kernel_stats",

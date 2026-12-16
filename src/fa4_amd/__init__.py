@@ -7,6 +7,7 @@ from .cache_utils import (
     clear_disk_cache,
     clear_memory_cache,
     get_cache_dir,
+    filter_precompile_specs,
     precompile_shapes,
 )
 from .config import (
@@ -53,6 +54,7 @@ __all__ = [
     "is_rdna35_arch",
     "is_rdna4_arch",
     "is_supported_fa4_arch",
+    "filter_precompile_specs",
     "precompile_shapes",
     "select_bwd_config",
     "select_fwd_config",
