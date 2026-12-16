@@ -1,8 +1,10 @@
 # fa4-amd
 
-**FlashAttention-4 for AMD RDNA 4 GPUs (`gfx1201` & `gfx1200`) built with FlyDSL.**
+**FlashAttention-4 for AMD RDNA 4 GPUs (`gfx1201` & `gfx1200`) and the RDNA 3.5 Strix Halo APU (`gfx1151`), built with FlyDSL.**
 
 `fa4-amd` is a drop-in, `flash_attn.cute`-compatible FlashAttention-4 implementation targeting AMD RDNA 4 wave32 WMMA hardware (`16×16×16` BF16 / FP16 / FP8 E4M3FN, 64 KB LDS/WG, `V#` OOB-safe buffer descriptors). It covers full LLM inference, DiT diffusion, and training forward + backward passes, with persistent disk AOT caching (`< 10 ms` warm startup), `torch.compile(fullgraph=True)` custom ops, HIP Graph capture/replay, and multi-SKU RDNA 4 autotuning.
+
+On **Strix Halo** (AMD Ryzen AI Max+ 395, Radeon 8060S, `gfx1151`), a dedicated RDNA 3.5 kernel (`src/fa4_amd/kernels/fwd_fa4_gfx1151.py`) runs the **BF16 / FP16 forward pass**, including prefill, GQA, and split-KV decode. It is selected automatically. See [Strix Halo (`gfx1151`) Support & Benchmarks](#strix-halo-gfx1151-support--benchmarks) for what is covered and measured.
 
 ---
 
@@ -13,8 +15,12 @@
 | `gfx1201` (Full Die) | **Radeon AI PRO R9700 (32 GB)**, RX 9070 XT (16 GB) | 64 CUs · 64 MB L3 | **Hardware-verified & autotuned** |
 | `gfx1201` (Cut Die) | Radeon RX 9070 (16 GB) | 56 CUs · 64 MB L3 | Dynamic CU-count scaling (`get_device_num_cus`) |
 | `gfx1200` (Navi 44) | Radeon RX 9060 XT (16 GB / 8 GB) | 32 CUs · 32 MB L3 | **Compile-verified (zero VGPR spills)** & heuristic-tuned |
+| `gfx1151` (Strix Halo, RDNA 3.5 APU) | Ryzen AI Max+ 395 · **Radeon 8060S** (up to 128 GB unified LPDDR5X) | 40 CUs · 32 MB MALL | **Hardware-verified, BF16/FP16 forward only** (265/265 forward tests, zero VGPR spills incl. `D=256`). No FP8: RDNA 3.5 has no FP8 WMMA. Backward not yet verified. |
+| `gfx1150`, `gfx1100`–`gfx1103` (RDNA 3 / 3.5) | Strix Point, RX 7000 series, Radeon 780M | — | Accepted by dispatch (uses the `gfx1151` kernel path); **untested** |
 
-> **Dual-GPU workstations (dGPU + iGPU):** If your host also exposes an integrated GPU (e.g. `gfx1103` Radeon 780M), pin `HIP_VISIBLE_DEVICES=0` so PyTorch and FlyDSL target the discrete RDNA 4 GPU. `fa4-amd` fails fast with a clear error if dispatched to a non-RDNA 4 device.
+> **Dual-GPU workstations (dGPU + iGPU):** If your host also exposes an integrated GPU (e.g. `gfx1103` Radeon 780M), pin `HIP_VISIBLE_DEVICES=0` so PyTorch and FlyDSL target the discrete RDNA 4 GPU. RDNA 3 iGPUs are now accepted by dispatch (untested), so `fa4-amd` no longer refuses them; pin the device explicitly. `fa4-amd` fails fast with a clear error on any GPU outside the supported list (e.g. CDNA, RDNA 2).
+>
+> **Strix Halo:** the Radeon 8060S is the only GPU on the host, so no pinning is needed (`HIP_VISIBLE_DEVICES=0` is harmless).
 
 ---
 
@@ -27,6 +33,7 @@
 - **Full Training Backward Pass**: 3-stage FlyDSL backward (`preprocess` + deterministic zero-atomic two-role `dK/dV` & `dQ` + optional fused atomic 5-GEMM + `postprocess`) wired into PyTorch autograd.
 - **Zero Cold-Start Overhead**: Persistent disk AOT ELF/HSACO cache (`~/.cache/fa4_amd/`, overridable via `FA4_AMD_CACHE_DIR`) reloading compiled kernels in **~6 ms** across process restarts, plus `fa4-amd-precompile` CLI.
 - **`torch.compile` & HIP Graphs**: Registered `torch.ops.fa4_amd.flash_attn_fwd` / `flash_attn_bwd` / `flash_attn_varlen_fwd` / `flash_attn_varlen_bwd` with `register_fake` and `register_autograd` for zero-graph-break `torch.compile(fullgraph=True)` and `torch.cuda.CUDAGraph` capture/replay.
+- **Strix Halo (`gfx1151`) forward kernel**: RDNA 3.5 `v16` WMMA fragment packing, `Q_IN_LDS` for `D_qk > 128`, so `D=256` (e.g. Qwen4-35B-A3B) runs at `BM=64, BN=32` with zero spills, and a GFX11 `vscnt` release fence before the LDS barrier in the fused split-KV combine. `BM=128` (8 waves) tiles for `D ≤ 128`, `pack_gqa` up to `seqlen_q ≤ 1024`, and the CU count is read from the device (40 on the Radeon 8060S).
 
 ---
 
@@ -43,6 +50,44 @@ pip install --no-build-isolation -e ".[dev]"
 # Optional: precompile common LLM & DiT shapes into ~/.cache/fa4_amd
 HIP_VISIBLE_DEVICES=0 fa4-amd-precompile --profiles llm dit training
 ```
+
+### Strix Halo (`gfx1151`) Setup
+
+The package and install command are the same; Strix Halo needs a ROCm / PyTorch build that includes `gfx1151`, plus a few host settings.
+
+**Tested stack:** PyTorch `2.16.0a0+rocm10.3.0` nightly (HIP `7.18`), FlyDSL `0.5.5`, Python `3.12`, Ubuntu 24.04, ROCm `10.1` host runtime. Use a PyTorch wheel or container built for `gfx1151` (e.g. a TheRock nightly). Stock `gfx110x`/`gfx120x` wheels do not include `gfx1151` code objects.
+
+1. **Give the GPU enough unified memory.** Strix Halo has no dedicated VRAM; PyTorch allocates from GTT. The tested host boots with these kernel parameters, sized for a 128 GB machine:
+   ```text
+   amdgpu.gttsize=131072 ttm.pages_limit=31457280 amdgpu.cwsr_enable=0
+   ```
+   `gttsize` is in MiB (128 GiB). `ttm.pages_limit` is in 4 KiB pages (120 GiB). Scale both to your RAM. `amdgpu.cwsr_enable=0` is what the tested host uses; it is not known to be required by `fa4-amd`.
+
+2. **Container access (optional).** If you run PyTorch in a container, pass the GPU devices and the render group:
+   ```bash
+   docker run --rm -it \
+     --device=/dev/kfd --device=/dev/dri \
+     --group-add "$(stat -c '%g' /dev/kfd)" --ipc=host \
+     -v "$PWD:/workspace/fa4-amd" -w /workspace/fa4-amd \
+     <your-gfx1151-pytorch-image> bash
+   ```
+
+3. **Install** inside that environment exactly as above (`pip install --no-build-isolation -e ".[dev]"`). Check the arch is detected:
+   ```bash
+   python -c "import torch, fa4_amd; print(torch.cuda.get_device_properties(0).gcnArchName, fa4_amd.is_supported_fa4_arch('gfx1151'))"
+   # -> gfx1151 True   (the arch name may carry a feature suffix such as :xnack-)
+   ```
+
+4. **Precompile BF16/FP16 shapes only.** The built-in `llm` and `dit` profiles include FP8 shapes, and `training` runs the backward pass. Neither is supported on `gfx1151`, and the FP8 shapes stop `fa4-amd-precompile` with `NotImplementedError`. Precompile through the Python API instead:
+   ```python
+   from fa4_amd import precompile_shapes
+   precompile_shapes([
+       {"dtype": "bf16", "head_dim": 128, "group_size": 4, "causal": True, "seqlen_q": 2048, "seqlen_kv": 2048},
+       {"dtype": "bf16", "head_dim": 128, "group_size": 4, "causal": True, "seqlen_q": 1, "seqlen_kv": 8192, "num_splits": 0},
+       {"dtype": "bf16", "head_dim": 256, "group_size": 8, "causal": True, "seqlen_q": 2048, "seqlen_kv": 2048},
+   ])
+   ```
+   To cross-compile for `gfx1151` from another machine, run the same script with `FLYDSL_GPU_ARCH=gfx1151 COMPILE_ONLY=1`. `fa4-amd-precompile --arch gfx1151` accepts the arch, but every built-in profile contains FP8 shapes or the backward pass.
 
 ---
 
@@ -91,6 +136,27 @@ out_fp8, _ = flash_attn_func(
     causal=True,
 )
 ```
+
+### On Strix Halo (`gfx1151`)
+
+The import and API are the same; the `gfx1151` kernel is picked automatically from the device arch. Keep to BF16/FP16 inference:
+
+```python
+import torch
+from fa4_amd import flash_attn_func
+
+# Qwen4-style GQA, D=256 (Q_IN_LDS is enabled automatically for D_qk > 128)
+q = torch.randn(1, 4096, 16, 256, device="cuda", dtype=torch.bfloat16)
+k = torch.randn(1, 4096, 2, 256, device="cuda", dtype=torch.bfloat16)
+v = torch.randn(1, 4096, 2, 256, device="cuda", dtype=torch.bfloat16)
+out, _ = flash_attn_func(q, k, v, causal=True)
+
+# Split-KV decode works the same way
+out_dec, _ = flash_attn_func(q[:, -1:], k, v, causal=True, num_splits=0)
+```
+
+- Passing FP8 tensors with `scales=` raises `NotImplementedError` on `gfx1151`.
+- `flash_attn_bwd` and autograd still dispatch to the RDNA 4 backward kernels and are **not verified** on `gfx1151`. Use `fa4-amd` for inference there.
 
 ---
 
@@ -178,6 +244,39 @@ Notes: Stock, SDPA, and FlashAttention-2 have no FP8 attention path on RDNA 4, s
 
 ---
 
+## Strix Halo (`gfx1151`) Support & Benchmarks
+
+Hardware: **AMD Ryzen AI Max+ 395** with integrated **Radeon 8060S** (`gfx1151`, RDNA 3.5, 40 CUs / 20 WGPs, 32 MB MALL, 256-bit LPDDR5X-8000 unified memory). Ceilings:
+- **~59 TFLOP/s BF16/FP16** WMMA peak at 2.9 GHz, ~44 TFLOP/s sustained at the 85 W power limit.
+- **256 GB/s** spec memory bandwidth, ~228 GB/s measured.
+
+### What is covered on `gfx1151`
+
+| Area | Status |
+| :--- | :--- |
+| BF16 / FP16 forward: MHA, GQA/MQA, `pack_gqa`, causal & cross-attention, custom `softmax_scale` | ✅ verified |
+| Sliding window, `softcap`, `learnable_sink`, `return_lse`, non-contiguous / transposed views | ✅ verified |
+| Packed varlen (`cu_seqlens`, `seqused`), FlexAttention `score_mod` / `mask_mod`, CSR block sparsity | ✅ verified |
+| Single-launch split-KV decode + standalone `flash_attn_combine` | ✅ verified |
+| Large & asymmetric head dims, incl. `D=256` with zero VGPR spills (`Q_IN_LDS`) | ✅ verified |
+| Adversarial / regression cases, thread-safe dispatch, in-process kernel cache reuse | ✅ verified |
+| `torch.compile(fullgraph=True)`, HIP Graph capture/replay, persistent disk cache across restarts | ⚠️ not verified (`tests/test_phase4.py` requires RDNA 4 and skips on `gfx1151`) |
+| FP8 E4M3FN forward | ❌ not supported (no FP8 WMMA on RDNA 3.5; raises `NotImplementedError`) |
+| Backward pass / training | ⚠️ not verified (dispatches to the RDNA 4 kernels) |
+| Autotuner (`bench/autotune_rdna4.py`) | ⚠️ RDNA 4 only; `gfx1151` uses the built-in heuristic tiles |
+
+**Tests:** `tests/test_fwd.py` + `tests/test_fwd_phase2.py` give **265 / 265 passing** (all non-FP8 forward tests) on the Radeon 8060S.
+
+### Measured performance (BF16, `D=128`)
+
+| Workload | `fa4-amd` on `gfx1151` | Reference |
+| :--- | :---: | :--- |
+| Prefill, 8K context | **38.4 TFLOP/s** | **5.08×** PyTorch SDPA on the same GPU; ~65% of the 59 TFLOP/s spec peak, ~87% of the ~44 TFLOP/s sustained figure |
+| Split-KV decode (`S_q = 1`), 32K context | **184 GB/s** effective | ~81% of the ~228 GB/s measured bandwidth |
+
+These are the two shapes measured during the port. A full sweep (the R9700 tables above, run with `bench/bench_fwd.py` / `bench/bench_phase2.py`) has not been run on `gfx1151` yet.
+---
+
 ## Persistent Disk Cache, Autotuning & Environment Variables
 
 | Env Variable | Default | Purpose |
@@ -185,7 +284,7 @@ Notes: Stock, SDPA, and FlashAttention-2 have no FP8 attention path on RDNA 4, s
 | `FA4_AMD_CACHE_DIR` | `~/.cache/fa4_amd` | Directory for AOT ELF/HSACO kernel cache (`.o` + `.meta.json`). |
 | `FA4_AMD_DISABLE_CACHE` | `0` | Set `1` to bypass persistent disk cache reads/writes. |
 | `FA4_AMD_TUNING_FILE` | *(unset)* | Path to a versioned JSON tuning table emitted by `bench/autotune_rdna4.py`. |
-| `FLYDSL_GPU_ARCH` + `COMPILE_ONLY=1` | *(auto)* | Cross-compile & verify HSACO for another RDNA 4 arch (e.g. `gfx1200`). |
+| `FLYDSL_GPU_ARCH` + `COMPILE_ONLY=1` | *(auto)* | Cross-compile & verify HSACO for another supported arch (e.g. `gfx1200`, `gfx1151`). |
 
 ### Running Tests, Benchmarks & Autotuner
 
@@ -203,7 +302,12 @@ HIP_VISIBLE_DEVICES=0 python bench/bench_bwd.py --dtype bf16
 
 # Run RDNA 4 offline autotuner (validates numerical accuracy + zero VGPR spills)
 HIP_VISIBLE_DEVICES=0 python bench/autotune_rdna4.py --out tuning_rdna4.json
+
+# Strix Halo (gfx1151): the forward suites (265 tests; FP8 cases are not applicable)
+pytest tests/test_fwd.py tests/test_fwd_phase2.py -q
 ```
+
+On `gfx1151`, run only the forward suites. `tests/test_bwd.py` covers the backward pass, which is not verified there. `tests/test_phase4.py` (`torch.compile`, HIP Graphs, persistent cache, autotune) skips itself on non-RDNA 4 GPUs.
 
 ---
 
